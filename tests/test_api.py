@@ -1,0 +1,394 @@
+"""Tests for the HA-independent Hermes API client (api.py)."""
+
+from __future__ import annotations
+
+import asyncio
+
+import aiohttp
+import pytest
+
+from custom_components.hermes_conversation.api import (
+    HermesAuthError,
+    HermesClient,
+    HermesConnectionError,
+    HermesResponseError,
+    ResponseStreamReader,
+    SSEParser,
+    normalize_url,
+)
+
+from .fake_hermes import (
+    API_KEY,
+    FakeHermes,
+    commentary_item,
+    completed,
+    failed,
+    message_added,
+    simple_stream,
+    sse,
+    text_delta,
+)
+
+# --- SSE framing --------------------------------------------------------------------------------
+
+
+def test_sse_parser_ignores_keepalive_comments_and_joins_multiline_data() -> None:
+    """Comment lines are dropped, data lines join with newlines, blank line dispatches."""
+    parser = SSEParser()
+    raw = b': keepalive\n\nevent: a\ndata: line1\ndata: line2\nid: 7\n\n:keepalive\n\ndata: {"x": 1}\n\n'
+    assert parser.feed(raw) == [("a", "line1\nline2"), (None, '{"x": 1}')]
+
+
+def test_sse_parser_handles_frames_split_across_chunks_and_crlf() -> None:
+    """Bytes may arrive split anywhere, even inside a UTF-8 character, with CRLF line ends."""
+    parser = SSEParser()
+    raw = 'event: response.output_text.delta\r\ndata: {"delta": "héllo"}\r\n\r\n'.encode()
+    events = []
+    for i in range(len(raw)):
+        events += parser.feed(raw[i : i + 1])
+    assert events == [("response.output_text.delta", '{"delta": "héllo"}')]
+
+
+def test_sse_parser_skips_events_without_data_and_strips_one_space() -> None:
+    """An event with no data lines is not dispatched; only one leading space is removed."""
+    parser = SSEParser()
+    assert parser.feed(b"event: ping\n\ndata:  two spaces\n\ndata:none\n\n") == [(None, " two spaces"), (None, "none")]
+
+
+# --- Hermes Responses event handling -------------------------------------------------------------
+
+
+def _feed(reader: ResponseStreamReader, frames: list[bytes]) -> str:
+    parser = SSEParser()
+    out = []
+    for frame in frames:
+        for event, data in parser.feed(frame):
+            out += reader.handle(event, data)
+    return "".join(out)
+
+
+def test_reader_yields_text_deltas_and_stops_at_completed() -> None:
+    """Text deltas are yielded; anything after response.completed is ignored."""
+    reader = ResponseStreamReader()
+    frames = [b": keepalive\n\n", *simple_stream("Hi", " there."), text_delta("late")]
+    assert _feed(reader, frames) == "Hi there."
+    assert reader.done
+
+
+def test_reader_skips_commentary_when_speak_progress_off() -> None:
+    """Commentary message items (phase=commentary) are dropped by default."""
+    reader = ResponseStreamReader(speak_progress=False)
+    frames = [
+        *commentary_item("One sec, I need to check a few things."),
+        message_added(output_index=1),
+        text_delta("It is 21 degrees."),
+        completed("It is 21 degrees."),
+    ]
+    assert _feed(reader, frames) == "It is 21 degrees."
+
+
+def test_reader_speaks_commentary_with_sentence_break_when_speak_progress_on() -> None:
+    """Commentary text is emitted once (added + done), then a sentence break, then the answer."""
+    reader = ResponseStreamReader(speak_progress=True)
+    frames = [
+        *commentary_item("One sec, I need to check a few things."),
+        message_added(output_index=1),
+        text_delta("It is 21 degrees."),
+        completed("It is 21 degrees."),
+    ]
+    assert _feed(reader, frames) == "One sec, I need to check a few things.\nIt is 21 degrees."
+
+
+def test_reader_adds_full_stop_to_commentary_without_punctuation() -> None:
+    """Commentary that lacks sentence-ending punctuation gets '. ' style break so TTS pauses."""
+    reader = ResponseStreamReader(speak_progress=True)
+    frames = [
+        *commentary_item("Checking the lights", item_id="c1", output_index=0),
+        *commentary_item("Almost there!", item_id="c2", output_index=2),
+        message_added(output_index=3),
+        text_delta("Done.", output_index=3),
+        completed("Done."),
+    ]
+    assert _feed(reader, frames) == "Checking the lights.\nAlmost there!\nDone."
+
+
+def test_reader_handles_streamed_commentary_deltas() -> None:
+    """Deltas that belong to a commentary item follow the speak_progress option too."""
+    frames = [
+        sse(
+            "response.output_item.added",
+            {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"id": "c1", "type": "message", "phase": "commentary", "content": []},
+            },
+        ),
+        text_delta("Let me look", item_id="c1", output_index=0),
+        sse(
+            "response.output_item.done",
+            {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "c1",
+                    "type": "message",
+                    "phase": "commentary",
+                    "content": [{"type": "output_text", "text": "Let me look"}],
+                },
+            },
+        ),
+        message_added(output_index=1),
+        text_delta("Found it.", output_index=1),
+        completed("Found it."),
+    ]
+    assert _feed(ResponseStreamReader(speak_progress=False), frames) == "Found it."
+    assert _feed(ResponseStreamReader(speak_progress=True), frames) == "Let me look.\nFound it."
+
+
+def test_reader_matches_commentary_by_output_index_when_item_id_missing() -> None:
+    """A delta without item_id is attributed via its output_index."""
+    frames = [
+        sse(
+            "response.output_item.added",
+            {"output_index": 0, "item": {"id": "c1", "type": "message", "phase": "commentary", "content": []}},
+        ),
+        sse("response.output_text.delta", {"output_index": 0, "delta": "thinking aloud"}),
+        sse("response.output_text.delta", {"output_index": 1, "delta": "Answer."}),
+        completed("Answer."),
+    ]
+    assert _feed(ResponseStreamReader(), frames) == "Answer."
+
+
+def test_reader_falls_back_to_completed_output_when_no_deltas() -> None:
+    """If no text was streamed, the final message text comes from the completed envelope."""
+    reader = ResponseStreamReader()
+    assert _feed(reader, [completed("Only at the end.")]) == "Only at the end."
+
+
+@pytest.mark.parametrize(
+    ("frame", "message"),
+    [
+        (failed("model exploded"), "model exploded"),
+        (
+            sse("response.cancelled", {"type": "response.cancelled", "response": {"status": "cancelled"}}),
+            "cancelled",
+        ),
+        (sse("error", {"type": "error", "error": {"message": "rate limited"}}), "rate limited"),
+        (sse("error", {"type": "error", "message": "flat message"}), "flat message"),
+    ],
+)
+def test_reader_raises_on_failure_events(frame: bytes, message: str) -> None:
+    """response.failed / response.cancelled / error raise HermesResponseError with the message."""
+    with pytest.raises(HermesResponseError, match=message):
+        _feed(ResponseStreamReader(), [message_added(), text_delta("partial"), frame])
+
+
+def test_reader_ignores_unknown_events_and_bad_json() -> None:
+    """hermes.status, reasoning and malformed data frames are skipped."""
+    frames = [
+        sse("hermes.status", {"kind": "waiting"}),
+        b"event: response.output_text.delta\ndata: {not json\n\n",
+        sse("response.reasoning_summary_text.delta", {"delta": "secret thoughts"}),
+        *simple_stream("Fine."),
+    ]
+    assert _feed(ResponseStreamReader(), frames) == "Fine."
+
+
+def test_reader_incomplete_status_ends_stream() -> None:
+    """response.incomplete ends the stream, keeping the text so far."""
+    reader = ResponseStreamReader()
+    assert _feed(reader, [message_added(), text_delta("Half"), completed("Half", status="incomplete")]) == "Half"
+    assert reader.done
+
+
+# --- URL helper ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (" http://192.168.1.10:8642/v1/ ", "http://192.168.1.10:8642/v1"),
+        ("http://host:8642/p/kitchen/v1", "http://host:8642/p/kitchen/v1"),
+        ("HTTP://Host:8642/v1//", "http://host:8642/v1"),
+    ],
+)
+def test_normalize_url(raw: str, expected: str) -> None:
+    """Whitespace and trailing slashes go, scheme and host are lowercased."""
+    assert normalize_url(raw) == expected
+
+
+# --- HTTP client against a real aiohttp server ---------------------------------------------------
+
+
+async def _collect(client: HermesClient, **kwargs) -> str:
+    params = {"model": "hermes-agent", "text": "hi", "conversation": "homeassistant-abc", "instructions": "be brief"}
+    params.update(kwargs)
+    return "".join([chunk async for chunk in client.async_stream_response(**params)])
+
+
+async def test_client_lists_models_with_bearer_auth(fake: FakeHermes) -> None:
+    """GET /models returns the model ids and sends the API key as a bearer token."""
+    fake.models = ["kitchen", "other"]
+    async with aiohttp.ClientSession() as session:
+        client = HermesClient(session, fake.url + "/", API_KEY)
+        assert await client.async_get_models() == ["kitchen", "other"]
+    assert fake.headers[0]["Authorization"] == f"Bearer {API_KEY}"
+
+
+async def test_client_streams_response_over_http(fake: FakeHermes) -> None:
+    """POST /responses sends the documented body and yields the streamed text."""
+    fake.stream = [b": keepalive\n\n", *commentary_item("One sec."), *simple_stream("It's ", "sunny.")]
+    fake.chunk_delay = 0.001
+    async with aiohttp.ClientSession() as session:
+        client = HermesClient(session, fake.url, API_KEY)
+        assert await _collect(client) == "It's sunny."
+        assert await _collect(client, speak_progress=True) == "One sec.\nIt's sunny."
+    assert fake.requests[0] == {
+        "model": "hermes-agent",
+        "input": "hi",
+        "conversation": "homeassistant-abc",
+        "instructions": "be brief",
+        "stream": True,
+        "store": True,
+    }
+
+
+async def test_client_json_fallback(fake: FakeHermes) -> None:
+    """A non-streaming JSON reply is accepted; commentary follows the option there too."""
+    fake.json_body = {
+        "status": "completed",
+        "output": [
+            {"type": "message", "phase": "commentary", "content": [{"type": "output_text", "text": "Checking"}]},
+            {"type": "function_call", "name": "web_search", "arguments": "{}"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "All good."}]},
+        ],
+    }
+    async with aiohttp.ClientSession() as session:
+        client = HermesClient(session, fake.url, API_KEY)
+        assert await _collect(client) == "All good."
+        assert await _collect(client, speak_progress=True) == "Checking.\nAll good."
+
+
+async def test_client_json_fallback_failed_status(fake: FakeHermes) -> None:
+    """A failed JSON response raises HermesResponseError."""
+    fake.json_body = {"status": "failed", "output": [], "error": {"message": "no credits"}}
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(HermesResponseError, match="no credits"):
+            await _collect(HermesClient(session, fake.url, API_KEY))
+
+
+async def test_client_failed_stream_raises(fake: FakeHermes) -> None:
+    """A response.failed event surfaces as HermesResponseError."""
+    fake.stream = [message_added(), text_delta("Par"), failed("provider down")]
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(HermesResponseError, match="provider down"):
+            await _collect(HermesClient(session, fake.url, API_KEY))
+
+
+async def test_client_stream_cut_without_terminal_event(fake: FakeHermes) -> None:
+    """A stream that ends early keeps its text, but with no text at all it is a connection error."""
+    async with aiohttp.ClientSession() as session:
+        client = HermesClient(session, fake.url, API_KEY)
+        fake.stream = [message_added(), text_delta("Partial answer")]
+        assert await _collect(client) == "Partial answer"
+        fake.stream = [b": keepalive\n\n"]
+        with pytest.raises(HermesConnectionError):
+            await _collect(client)
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_client_auth_errors(fake: FakeHermes, status: int) -> None:
+    """A wrong key raises HermesAuthError on both endpoints; so does a 403."""
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(HermesAuthError):
+            await HermesClient(session, fake.url, "wrong").async_get_models()
+        fake.responses_status = status
+        with pytest.raises(HermesAuthError):
+            await _collect(HermesClient(session, fake.url, API_KEY))
+
+
+async def test_client_server_error_is_connection_error(fake: FakeHermes) -> None:
+    """5xx responses are connection errors (Hermes is unavailable)."""
+    fake.models_status = 502
+    fake.responses_status = 503
+    async with aiohttp.ClientSession() as session:
+        client = HermesClient(session, fake.url, API_KEY)
+        with pytest.raises(HermesConnectionError):
+            await client.async_get_models()
+        with pytest.raises(HermesConnectionError):
+            await _collect(client)
+
+
+async def test_client_other_http_error_is_response_error(fake: FakeHermes) -> None:
+    """Unexpected 4xx answers raise HermesResponseError."""
+    fake.models_status = 404
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(HermesResponseError):
+            await HermesClient(session, fake.url, API_KEY).async_get_models()
+
+
+async def test_client_bad_models_payload_is_response_error(socket_enabled: None, aiohttp_server) -> None:
+    """A /models body that is not the OpenAI list shape raises HermesResponseError."""
+    from aiohttp import web
+
+    async def handler(request):
+        return web.Response(text="not json", content_type="text/plain")
+
+    app = web.Application()
+    app.router.add_get("/v1/models", handler)
+    server = await aiohttp_server(app)
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(HermesResponseError):
+            await HermesClient(session, str(server.make_url("/v1")), API_KEY).async_get_models()
+
+
+async def test_client_connection_refused(socket_enabled: None) -> None:
+    """Nothing listening raises HermesConnectionError."""
+    async with aiohttp.ClientSession() as session:
+        client = HermesClient(session, "http://127.0.0.1:9/v1", API_KEY)
+        with pytest.raises(HermesConnectionError):
+            await client.async_get_models()
+        with pytest.raises(HermesConnectionError):
+            await _collect(client)
+
+
+async def test_client_timeout(fake: FakeHermes) -> None:
+    """A turn that exceeds the timeout raises HermesConnectionError."""
+    fake.stream = [message_added(), text_delta("slow"), completed("slow")]
+    fake.chunk_delay = 0.5
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(HermesConnectionError, match="[Tt]imed out"):
+            await _collect(HermesClient(session, fake.url, API_KEY), timeout=0.2)
+
+
+async def test_client_does_not_send_key_when_empty(fake: FakeHermes) -> None:
+    """With no API key configured no Authorization header is sent."""
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(HermesAuthError):
+            await HermesClient(session, fake.url, "").async_get_models()
+    assert "Authorization" not in fake.headers[0]
+
+
+def test_reader_edge_cases() -> None:
+    """Non-object JSON is ignored, empty commentary adds no break, a plain-string error is used as is."""
+    reader = ResponseStreamReader(speak_progress=True)
+    frames = [b"data: [1, 2]\n\n", *commentary_item("  "), *simple_stream("Ok.")]
+    assert _feed(reader, frames) == "Ok."
+    with pytest.raises(HermesResponseError, match="plain string"):
+        _feed(ResponseStreamReader(), [sse("error", {"error": "plain string"})])
+
+
+async def test_client_models_timeout(socket_enabled: None, aiohttp_server) -> None:
+    """A /models call that hangs raises HermesConnectionError."""
+    from aiohttp import web
+
+    async def handler(request):
+        await asyncio.sleep(1)
+        return web.json_response({"data": []})
+
+    app = web.Application()
+    app.router.add_get("/v1/models", handler)
+    server = await aiohttp_server(app)
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(HermesConnectionError, match="Timed out"):
+            await HermesClient(session, str(server.make_url("/v1")), API_KEY).async_get_models(timeout=0.1)

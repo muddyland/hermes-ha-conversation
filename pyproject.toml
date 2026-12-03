@@ -1,0 +1,39 @@
+[project]
+name = "hermes-ha-conversation"
+version = "0.1.0"
+description = "Home Assistant conversation agent backed by a Hermes Agent profile"
+requires-python = ">=3.14.2"
+license = "MIT"
+
+[tool.ruff]
+line-length = 120
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["custom_components"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# The HA test plugin is loaded from tests/conftest.py (after a small HA 2026.12 compatibility
+# shim), so its entry point and respx's (which imports httpx before HA aliases it) are disabled.
+addopts = [
+    "-p", "no:homeassistant",
+    "-p", "no:respx",
+    "--cov=custom_components.hermes_conversation",
+    "--cov-report=term-missing",
+    "--cov-fail-under=90",
+]
+filterwarnings = [
+    # Third-party deprecations raised inside Home Assistant / its dependencies, not by this integration.
+    "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning:backoff",
+    "ignore:Inheritance class HomeAssistantApplication from web.Application is discouraged:DeprecationWarning",
+]
+
+[tool.coverage.run]
+branch = true

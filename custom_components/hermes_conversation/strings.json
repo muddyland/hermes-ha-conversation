@@ -1,0 +1,56 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Hermes",
+        "description": "Connect a Hermes Agent profile's API server as an Assist conversation agent.",
+        "data": {
+          "url": "API URL",
+          "api_key": "API key",
+          "verify_ssl": "Verify SSL certificate"
+        },
+        "data_description": {
+          "url": "Base URL of the profile's API server, ending in /v1, for example http://192.168.1.10:8642/v1 or http://192.168.1.10:8642/p/kitchen/v1 behind the multi-profile gateway.",
+          "api_key": "The profile's API_SERVER_KEY.",
+          "verify_ssl": "Turn off only for HTTPS with a self-signed certificate."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate with Hermes",
+        "description": "Hermes at {url} rejected the API key. Enter the profile's current API_SERVER_KEY.",
+        "data": {
+          "api_key": "API key"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to Hermes. Check the URL and that the API server is running.",
+      "invalid_auth": "Invalid API key.",
+      "invalid_url": "Invalid URL.",
+      "unknown": "Unexpected error. Check that the URL points at a Hermes API server and ends in /v1."
+    },
+    "abort": {
+      "already_configured": "This Hermes API server is already configured.",
+      "reauth_successful": "Re-authentication was successful."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Hermes voice options",
+        "data": {
+          "instructions": "Instructions",
+          "speak_progress": "Speak progress messages",
+          "timeout": "Timeout",
+          "conversation_prefix": "Conversation prefix"
+        },
+        "data_description": {
+          "instructions": "Extra system instructions sent with every turn. Leave empty to send none.",
+          "speak_progress": "Speak the short lines Hermes writes before using tools (for example 'One sec, I need to check a few things.') instead of staying silent until the final answer.",
+          "timeout": "How long to wait for a complete answer, in seconds (10-600).",
+          "conversation_prefix": "Hermes keeps history per named conversation, called the prefix followed by the Home Assistant conversation id."
+        }
+      }
+    }
+  }
+}

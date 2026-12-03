@@ -1,0 +1,24 @@
+# Test/lint toolchain for Home Assistant 2026.12.0.
+# pytest-homeassistant-custom-component has no release for 2026.12 yet (newest, 0.13.375,
+# pins homeassistant==2026.10.4), so it is installed separately with --no-deps from
+# requirements-phacc.txt; its runtime test dependencies are pinned here instead.
+homeassistant==2026.12.0
+# requirements of the conversation integration (manifest of HA 2026.12.0), not installed with HA
+gazetteer-matcher==1.1.0
+hassil==3.13.1
+home-assistant-intents==2026.12.1
+pytest==9.0.3
+pytest-asyncio==1.4.0
+pytest-aiohttp==1.1.1
+pytest-cov==7.1.0
+pytest-freezer==0.4.9
+pytest-socket==0.8.1
+pytest-timeout==2.4.0
+pytest-unordered==0.8.0
+pytest-xdist==3.8.0
+freezegun==1.5.5
+paho-mqtt==2.1.0
+requests-mock==1.12.1
+respx==0.23.1
+syrupy==6.1.1
+ruff==0.17.6

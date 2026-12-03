@@ -1,0 +1,180 @@
+stages:
+  - lint
+  - test
+  - validate
+  - package
+
+# ── Two instances ─────────────────────────────────────────────────────────
+# This file runs unchanged on the internal GitLab and on the public mirror.
+#
+# Nothing here names an internal host or service. Where packages come from is
+# decided by PIP_INDEX_URL, which pip reads itself, so internally installs
+# resolve through the caching registry and on the mirror from PyPI, with no
+# difference in this file.
+#
+# The dependency audit comes from a shared template that exists only
+# internally. With CI_TEMPLATES unset (the mirror) the include is skipped and
+# nothing else in the pipeline changes. Its job runs in the `test` stage.
+include:
+  - project: $CI_TEMPLATES
+    ref: main
+    file: /audit.yml
+    rules:
+      - if: $CI_TEMPLATES
+
+variables:
+  # Plain images by default; override per project to use a mirror.
+  PYTHON_IMAGE: "python:3.14-slim"
+  # Same Home Assistant release the integration targets (hacs.json
+  # "homeassistant"), so hassfest checks against the rules of that release
+  # rather than whatever the dev branch requires today.
+  HASSFEST_IMAGE: "ghcr.io/home-assistant/hassfest:2026.12.0"
+  # Used only for the release job on tags. It also ships glab, which the
+  # `release:` keyword prefers on current GitLab.
+  RELEASE_CLI_IMAGE: "registry.gitlab.com/gitlab-org/release-cli:v0.24.0"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+
+# ── Shared bases ──────────────────────────────────────────────────────────
+
+.python_base:
+  image: $PYTHON_IMAGE
+  tags: [saas-linux-small-amd64]
+  # Home Assistant and its test harness are a large install; keep the wheels.
+  cache:
+    key:
+      files: [requirements-test.txt, requirements-phacc.txt]
+    paths: [.cache/pip]
+  before_script:
+    - pip install --quiet -r requirements-test.txt
+    # pytest-homeassistant-custom-component pins an older homeassistant, so it
+    # goes in without its dependencies; requirements-test.txt pins them.
+    - pip install --quiet --no-deps -r requirements-phacc.txt
+
+# ── Lint ──────────────────────────────────────────────────────────────────
+
+lint:
+  stage: lint
+  image: $PYTHON_IMAGE
+  tags: [saas-linux-small-amd64]
+  before_script:
+    # Only ruff, at the version requirements-test.txt pins, rather than all of
+    # Home Assistant.
+    - pip install --quiet "$(grep -E '^ruff==' requirements-test.txt)"
+  script:
+    - ruff check .
+    - ruff format --check .
+
+# ── Test ──────────────────────────────────────────────────────────────────
+
+test:
+  extends: .python_base
+  stage: test
+  script:
+    # pyproject.toml sets the test paths, asyncio mode, coverage target, the
+    # terminal report the `coverage:` regex reads, and the 90% floor. CI adds
+    # only the report files GitLab reads.
+    - pytest --junitxml=report.xml --cov-report=xml:coverage.xml
+  coverage: '/^TOTAL.*\s(\d+(?:\.\d+)?)%/'
+  artifacts:
+    when: always
+    expire_in: 14 days
+    reports:
+      junit: report.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+
+# ── Validate ──────────────────────────────────────────────────────────────
+
+# manifest.json, hacs.json, strings.json against translations/en.json, and the
+# version against CHANGELOG.md (and against the tag, on a tag pipeline).
+# Stdlib only, so nothing to install.
+validate:metadata:
+  stage: validate
+  image: $PYTHON_IMAGE
+  tags: [saas-linux-small-amd64]
+  script:
+    - python scripts/validate.py
+
+# Home Assistant's own integration validator, the same one the hassfest
+# GitHub Action runs. Its entrypoint finds custom_components/*/manifest.json
+# relative to the working directory, which is the checkout.
+validate:hassfest:
+  stage: validate
+  image:
+    name: $HASSFEST_IMAGE
+    entrypoint: [""]
+  tags: [saas-linux-small-amd64]
+  script:
+    - /usr/src/homeassistant/script/hassfest/docker/entrypoint.sh
+
+# ── Package ───────────────────────────────────────────────────────────────
+# The zip holds the hermes_conversation/ directory, so unzipping it inside
+# /config/custom_components installs the integration.
+
+.package:
+  stage: package
+  image: $PYTHON_IMAGE
+  tags: [saas-linux-small-amd64]
+  script:
+    - VERSION="$(python scripts/validate.py --print-version)"
+    - |
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        ZIP="hermes_conversation-${VERSION}.zip"
+      else
+        ZIP="hermes_conversation-${VERSION}-${CI_COMMIT_SHORT_SHA}.zip"
+      fi
+      python -m zipfile -c "$ZIP" custom_components/hermes_conversation
+      python -m zipfile -l "$ZIP"
+      python scripts/validate.py --release-notes > release-notes.md
+      {
+        echo "PACKAGE_VERSION=$VERSION"
+        echo "PACKAGE_ZIP=$ZIP"
+        echo "PACKAGE_JOB_ID=$CI_JOB_ID"
+      } > package.env
+      cat package.env
+
+package:
+  extends: .package
+  rules:
+    # Branch pipelines only; tags get package:release instead.
+    - if: $CI_COMMIT_BRANCH
+  artifacts:
+    name: "hermes_conversation-$CI_COMMIT_SHORT_SHA"
+    paths: [hermes_conversation-*.zip]
+    expire_in: 30 days
+
+# On a tag the zip is what the release links to, so it must not expire.
+package:release:
+  extends: .package
+  rules:
+    - if: $CI_COMMIT_TAG
+  artifacts:
+    name: "hermes_conversation-$CI_COMMIT_TAG"
+    paths: [hermes_conversation-*.zip, release-notes.md]
+    expire_in: never
+    reports:
+      dotenv: package.env
+
+release:
+  stage: package
+  image: $RELEASE_CLI_IMAGE
+  tags: [saas-linux-small-amd64]
+  rules:
+    - if: $CI_COMMIT_TAG
+  needs:
+    - job: package:release
+      artifacts: true
+  script:
+    - echo "Releasing $CI_COMMIT_TAG with $PACKAGE_ZIP from job $PACKAGE_JOB_ID"
+  release:
+    tag_name: $CI_COMMIT_TAG
+    name: "Hermes Conversation $PACKAGE_VERSION"
+    # The CHANGELOG section for this version, written by package:release.
+    description: ./release-notes.md
+    assets:
+      links:
+        - name: $PACKAGE_ZIP
+          url: "$CI_PROJECT_URL/-/jobs/$PACKAGE_JOB_ID/artifacts/raw/$PACKAGE_ZIP"
+          link_type: package
