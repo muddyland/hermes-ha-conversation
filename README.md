@@ -36,8 +36,9 @@ Hermes keeps the history for that name on the server, so Home Assistant sends on
 turn. The reply is streamed, so text-to-speech can start before Hermes has finished. Hermes's tool calls are
 passed on to Home Assistant as external tool calls: Assist only starts speaking a reply early once it has more
 than 60 characters or text followed by a tool call, so this is what gets a short "Let me look that up." spoken
-while the tool runs instead of together with the answer. See [docs/architecture.md](docs/architecture.md) for
-the request flow, event handling and error mapping.
+while the tool runs instead of together with the answer. Voice requests also tell Hermes which satellite, area
+and device they came from, so it can answer later on the same satellite. See
+[docs/architecture.md](docs/architecture.md) for the request flow, event handling and error mapping.
 
 ## Requirements
 
@@ -108,12 +109,28 @@ Open the integration's **Configure** dialog to change:
 |---|---|---|
 | Instructions | Short spoken replies: no markdown, lists or URLs; the user is talking through a voice assistant; say one short sentence before using a tool. | Sent as `instructions` on every request. Hermes layers it on top of the profile's own system prompt. |
 | Speak progress | On | Speak Hermes's commentary — the short text the model writes alongside tool calls, such as "One sec, I need to check a few things" — ahead of the final answer. Off: only the final answer is spoken. |
+| Send request context | On | Add a line to the instructions saying which satellite, area and device a voice request came from, and its language (see [Which satellite asked](#which-satellite-asked)). Off: nothing is added. |
 | Timeout | 120 s (10–600) | Longest the integration waits for a turn to finish. Tool-heavy turns can take a while. |
 | Conversation prefix | `homeassistant` | Prefix of the Hermes conversation name. Change it if several Home Assistant instances talk to the same profile. |
 
 Speak progress only has something to speak if the profile sends commentary: leave
 `display.interim_assistant_messages` enabled for the profile's API server (it is on by default; setting it to
 `false` under `display:` or `display.platforms.api_server` suppresses commentary).
+
+### Which satellite asked
+
+With Send request context on, a request from a voice satellite ends its instructions with a line like:
+
+```text
+Request context: Home Assistant satellite assist_satellite.kitchen_voice_pe_assist_satellite ("Kitchen HA Voice"), area Kitchen, device Kitchen Voice PE, language en.
+```
+
+Hermes can then answer where the user is, also later: a background job that finishes after the turn can speak
+its result on the same satellite with `assist_satellite.announce` (or ask a follow-up with
+`assist_satellite.ask_question` / `assist_satellite.start_conversation`), given a Home Assistant tool that can
+call services. Parts Home Assistant does not know (no area, no friendly name) are left out; requests typed in
+the Assist dialog have no satellite or device and get no line. See
+[docs/architecture.md](docs/architecture.md#request-context) for where each part comes from.
 
 ### Serving over TLS
 

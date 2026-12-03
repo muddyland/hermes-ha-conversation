@@ -10,6 +10,7 @@ CONF_INSTRUCTIONS: Final = "instructions"
 CONF_TIMEOUT: Final = "timeout"
 CONF_CONVERSATION_PREFIX: Final = "conversation_prefix"
 CONF_SPEAK_PROGRESS: Final = "speak_progress"
+CONF_SEND_CONTEXT: Final = "send_context"
 
 DEFAULT_TITLE: Final = "Hermes"
 DEFAULT_MODEL: Final = "hermes-agent"
@@ -18,6 +19,7 @@ MIN_TIMEOUT: Final = 10
 MAX_TIMEOUT: Final = 600
 DEFAULT_CONVERSATION_PREFIX: Final = "homeassistant"
 DEFAULT_SPEAK_PROGRESS: Final = True
+DEFAULT_SEND_CONTEXT: Final = True
 DEFAULT_INSTRUCTIONS: Final = (
     "The user is talking to you through a voice assistant and hears your reply read aloud. "
     "Answer in short, plain spoken sentences. Do not use markdown, lists, tables, code, emoji or URLs. "
@@ -28,6 +30,7 @@ DEFAULT_OPTIONS: Final[dict[str, Any]] = {
     CONF_TIMEOUT: DEFAULT_TIMEOUT,
     CONF_CONVERSATION_PREFIX: DEFAULT_CONVERSATION_PREFIX,
     CONF_SPEAK_PROGRESS: DEFAULT_SPEAK_PROGRESS,
+    CONF_SEND_CONTEXT: DEFAULT_SEND_CONTEXT,
 }
 
 ERROR_SPEECH: Final = "Sorry, I couldn't reach Hermes."

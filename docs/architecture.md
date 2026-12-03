@@ -23,7 +23,7 @@ imports), `conversation.py` the conversation entity, `config_flow.py` setup and 
      "model": "<model id from /models>",
      "input": "<the user's sentence>",
      "conversation": "<prefix>-<Home Assistant conversation id>",
-     "instructions": "<Instructions option>",
+     "instructions": "<Instructions option>\n\n<extra system prompt>\n\n<request context>",
      "stream": true,
      "store": true
    }
@@ -31,7 +31,10 @@ imports), `conversation.py` the conversation entity, `config_flow.py` setup and 
 
    `model` is the id `GET {url}/models` returned when the entry was set up (the profile name). Only the new
    sentence is sent; Hermes supplies the history (see below). `instructions` is layered on top of the
-   profile's own system prompt, it does not replace it.
+   profile's own system prompt, it does not replace it. It is made of up to three parts, separated by a blank
+   line and each left out when empty: the Instructions option, Home Assistant's extra system prompt for this
+   turn (set by automations, for example `assist_satellite.start_conversation`), and the
+   [request context](#request-context) line.
 4. Hermes runs the turn: model calls, tool calls, more model calls. It streams Server-Sent Events while it
    works.
 5. The entity feeds text deltas and Hermes's tool calls into the chat log as they arrive
@@ -41,6 +44,37 @@ imports), `conversation.py` the conversation entity, `config_flow.py` setup and 
 6. When the stream completes, the entity builds the result from the chat log
    (`conversation.async_get_result_from_chat_log`). If the reply ends with a question, Home Assistant marks
    the conversation as continuing, and satellites that support it listen again without a wake word.
+
+## Request context
+
+Hermes can start work that outlives the turn: a background job, a reminder, a long task it reports on later.
+To answer the user where they are, it has to know which satellite the request came from, so it can call
+`assist_satellite.announce`, `assist_satellite.ask_question` or `assist_satellite.start_conversation` on that
+entity (through whatever Home Assistant tool the profile has). Home Assistant passes this on every turn in
+`ConversationInput` (`conversation/models.py` in 2026.12): `satellite_id` is the satellite's entity id and
+`device_id` its device; `assist_satellite/entity.py` sets both when it starts the pipeline. A request typed
+in the Assist dialog has neither.
+
+The entity turns them into one line at the end of `instructions`:
+
+```text
+Request context: Home Assistant satellite assist_satellite.kitchen_voice_pe_assist_satellite ("Kitchen HA Voice"), area Kitchen, device Kitchen Voice PE, language en.
+```
+
+| Part | Source | Left out when |
+|---|---|---|
+| `Home Assistant satellite <entity id> ("<name>")` | `satellite_id`; the name is the `friendly_name` of its state | no `satellite_id` (the name alone: no state or no friendly name) |
+| `area <name>` | the satellite entity's effective area (`entity_registry.async_get_effective_area_id`: its own area, else its device's), else the device's (`device_registry.async_get_effective_area_id`), named from the area registry | no area found |
+| `device <name>` | `device_id`, or else the satellite entity's device, from the device registry (name set by the user, else the integration's name) | no device, or it has no name |
+| `language <code>` | `language` of the turn | the line is left out entirely |
+
+There is no line when no satellite, area or device name is known, which covers every typed request. The line
+is the same on every turn of a conversation and costs a few dozen tokens. The **Send request context** option
+(on by default) turns it off, for example for a profile that should not learn room names.
+
+The area follows the order Home Assistant's own pipeline uses to decide whether targets are "in the satellite's
+area" (`_get_all_targets_in_satellite_area` in `assist_pipeline/default_pipeline.py`): the satellite entity
+first, then the device.
 
 ## SSE handling
 
