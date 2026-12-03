@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -34,6 +35,34 @@ class HermesConnectionError(HermesError):
 
 class HermesResponseError(HermesError):
     """Hermes answered, but with an error or something unexpected."""
+
+
+@dataclass(frozen=True, slots=True)
+class TextDelta:
+    """A piece of reply text to speak."""
+
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    """Hermes started one of its own tools (a ``function_call`` output item)."""
+
+    call_id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolOutput:
+    """A Hermes tool finished (a ``function_call_output`` item); ``output`` is its text."""
+
+    call_id: str
+    name: str
+    output: str
+
+
+type StreamEvent = TextDelta | ToolCall | ToolOutput
 
 
 def normalize_url(url: str) -> str:
@@ -108,7 +137,7 @@ def _sentence_break(text: str) -> str:
 
 
 class ResponseStreamReader:
-    """Turns Hermes Responses stream events into the text to speak.
+    """Turns Hermes Responses stream events into text to speak and tool events.
 
     Commentary items (``"phase": "commentary"``, text the model writes next to tool calls) are
     skipped unless ``speak_progress`` is set; then their text is emitted followed by a sentence
@@ -123,6 +152,9 @@ class ResponseStreamReader:
         self._phase_by_index: dict[int, str | None] = {}
         self._commentary_streamed: dict[str, str] = {}  # item key -> text streamed so far
         self._commentary_finished: set[str] = set()
+        self._tool_names: dict[str, str] = {}  # call id -> tool name
+        self._tool_outputs: set[str] = set()
+        self._answer = ""  # answer text (not commentary) emitted so far
 
     def _phase(self, payload: dict[str, Any]) -> tuple[str, str | None]:
         """Return (item key, phase) for an event that references an output item."""
@@ -144,13 +176,27 @@ class ResponseStreamReader:
         key = str(item_id) if item_id is not None else f"#{payload.get('output_index')}"
         return key, item
 
-    def _emit(self, text: str) -> list[str]:
+    def _emit(self, text: str) -> list[StreamEvent]:
         if not text:
             return []
         self.text_emitted = True
-        return [text]
+        return [TextDelta(text)]
 
-    def _finish_commentary(self, key: str, text: str) -> list[str]:
+    def _tool_item(self, item: dict[str, Any]) -> list[StreamEvent]:
+        """Report a tool call or tool output once per call id (Hermes sends both added and done)."""
+        call_id = str(item.get("call_id") or item.get("id") or "")
+        if item.get("type") == "function_call":
+            if call_id in self._tool_names:
+                return []
+            name = str(item.get("name") or "unknown")
+            self._tool_names[call_id] = name
+            return [ToolCall(call_id, name, _tool_arguments(item.get("arguments")))]
+        if call_id in self._tool_outputs:
+            return []
+        self._tool_outputs.add(call_id)
+        return [ToolOutput(call_id, self._tool_names.get(call_id, "unknown"), _tool_output(item.get("output")))]
+
+    def _finish_commentary(self, key: str, text: str) -> list[StreamEvent]:
         """Speak a commentary item once: whatever was not streamed yet, then a sentence break."""
         if key in self._commentary_finished or not self.speak_progress:
             return []
@@ -162,14 +208,14 @@ class ResponseStreamReader:
             return []
         return self._emit(rest + _sentence_break(full))
 
-    def _close_open_commentary(self) -> list[str]:
-        out: list[str] = []
+    def _close_open_commentary(self) -> list[StreamEvent]:
+        out: list[StreamEvent] = []
         for key, streamed in list(self._commentary_streamed.items()):
             out += self._finish_commentary(key, streamed)
         return out
 
-    def handle(self, event: str | None, data: str) -> list[str]:
-        """Handle one SSE event, return the text pieces it adds."""
+    def handle(self, event: str | None, data: str) -> list[StreamEvent]:
+        """Handle one SSE event, return the text pieces and tool events it adds."""
         if self.done:
             return []
         try:
@@ -183,6 +229,8 @@ class ResponseStreamReader:
 
         if event == "response.output_item.added" or event == "response.output_item.done":
             key, item = self._remember_item(payload)
+            if item.get("type") in ("function_call", "function_call_output"):
+                return self._tool_item(item)
             if item.get("phase") == "commentary" and item.get("type", "message") == "message":
                 text = _message_text(item)
                 if event == "response.output_item.done" or item.get("status") == "completed":
@@ -197,14 +245,17 @@ class ResponseStreamReader:
                     return []
                 self._commentary_streamed[key] = self._commentary_streamed.get(key, "") + delta
                 return self._emit(delta)
+            self._answer += delta
             return self._close_open_commentary() + self._emit(delta)
 
         if event in TERMINAL_OK:
             self.done = True
             out = self._close_open_commentary()
-            if not self.text_emitted:
-                response = payload.get("response") or {}
-                out += self._emit(output_text(response.get("output") or [], speak_progress=False))
+            # The final answer is normally streamed as deltas; speak whatever part of it was not.
+            response = payload.get("response") or {}
+            answer = output_text(response.get("output") or [], speak_progress=False)
+            if answer.startswith(self._answer):
+                out += self._emit(answer[len(self._answer) :])
             return out
 
         if event in TERMINAL_ERROR:
@@ -213,6 +264,28 @@ class ResponseStreamReader:
             raise HermesResponseError(_error_message(payload, default))
 
         return []
+
+
+def _tool_arguments(arguments: Any) -> dict[str, Any]:
+    """Tool call arguments as a dict: Hermes sends a JSON string; anything else is kept as ``raw``."""
+    if isinstance(arguments, dict):
+        return arguments
+    if not arguments:
+        return {}
+    try:
+        parsed = json.loads(arguments)
+    except TypeError, ValueError:
+        parsed = None
+    return parsed if isinstance(parsed, dict) else {"raw": str(arguments)}
+
+
+def _tool_output(output: Any) -> str:
+    """Tool output as text: a string, or the text of Hermes's ``input_text`` parts."""
+    if isinstance(output, str):
+        return output
+    if isinstance(output, list):
+        return "".join(part.get("text") or "" for part in output if isinstance(part, dict))
+    return "" if output is None else json.dumps(output)
 
 
 def output_text(output: list[Any], *, speak_progress: bool) -> str:
@@ -285,8 +358,12 @@ class HermesClient:
         instructions: str | None,
         speak_progress: bool = False,
         timeout: float = 120,
-    ) -> AsyncIterator[str]:
-        """Send one user turn (``POST /responses``) and yield the reply text as it streams."""
+    ) -> AsyncIterator[StreamEvent]:
+        """Send one user turn (``POST /responses``) and yield the reply as it streams.
+
+        Yields ``TextDelta`` for text to speak and ``ToolCall``/``ToolOutput`` for the tools Hermes runs
+        on its side, in stream order.
+        """
         body: dict[str, Any] = {
             "model": model,
             "input": text,
@@ -311,7 +388,7 @@ class HermesClient:
                     if payload.get("status") in ("failed", "cancelled") or payload.get("error"):
                         raise HermesResponseError(_error_message(payload, "Hermes reported an error"))
                     if reply := output_text(payload.get("output") or [], speak_progress=speak_progress):
-                        yield reply
+                        yield TextDelta(reply)
                     return
                 parser = SSEParser()
                 async for chunk in resp.content.iter_any():

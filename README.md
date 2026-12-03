@@ -24,7 +24,7 @@ you want Hermes to control devices, give the profile a tool for that (for exampl
                       hermes_conversation ── POST /v1/responses ──► API server for one profile
                         ▲                     conversation =          runs the turn: model,
                         │                     "homeassistant-<id>"    tools, skills, memory
-                        └───────── SSE text deltas ◄──────────────────┘
+                        └──── SSE text deltas, tool calls ◄───────────┘
                         │
                         ▼
                       text-to-speech
@@ -33,8 +33,11 @@ you want Hermes to control devices, give the profile a tool for that (for exampl
 
 Each Assist conversation maps to a named Hermes conversation, `<prefix>-<Home Assistant conversation id>`.
 Hermes keeps the history for that name on the server, so Home Assistant sends only the new sentence on each
-turn. The reply is streamed, so text-to-speech can start before Hermes has finished. See
-[docs/architecture.md](docs/architecture.md) for the request flow, event handling and error mapping.
+turn. The reply is streamed, so text-to-speech can start before Hermes has finished. Hermes's tool calls are
+passed on to Home Assistant as external tool calls: Assist only starts speaking a reply early once it has more
+than 60 characters or text followed by a tool call, so this is what gets a short "Let me look that up." spoken
+while the tool runs instead of together with the answer. See [docs/architecture.md](docs/architecture.md) for
+the request flow, event handling and error mapping.
 
 ## Requirements
 
@@ -91,7 +94,7 @@ URL forms:
   `gateway.standalone: true` and its own port).
 - `http://192.168.1.10:8642/p/<profile>/v1` — a secondary profile served through the default profile's
   multiplexing gateway. Use that profile's own `API_SERVER_KEY`, not the default profile's.
-- `https://hermes.example.lan/v1` — behind a TLS reverse proxy.
+- `https://hermes.example.lan/v1` — behind a TLS reverse proxy (see [Serving over TLS](#serving-over-tls)).
 
 The integration checks the URL and key with `GET <url>/models` before saving. The entry is named after the
 model id the server advertises, which is the profile name (`hermes-agent` for the default profile). Add the
@@ -112,6 +115,36 @@ Speak progress only has something to speak if the profile sends commentary: leav
 `display.interim_assistant_messages` enabled for the profile's API server (it is on by default; setting it to
 `false` under `display:` or `display.platforms.api_server` suppresses commentary).
 
+### Serving over TLS
+
+The Hermes API server has no TLS of its own. To use an `https://` URL, keep the API server on
+`127.0.0.1` and put a reverse proxy in front of it. Two settings matter:
+
+- **No buffering** (`proxy_buffering off` in nginx). Replies are Server-Sent Events; a buffering proxy holds
+  back the acknowledgement until the answer is done, so nothing is spoken early.
+- **A read timeout of at least 660 s.** Hermes only sends keepalive comments during a long tool call, and the
+  integration's turn timeout goes up to 600 s; the proxy must not give up first.
+
+nginx example, inside the `server` block that holds the certificate for `hermes.example.lan`:
+
+```nginx
+location /v1/ {
+    proxy_pass http://127.0.0.1:8642;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Connection "";
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 660s;
+    proxy_send_timeout 660s;
+    allow 192.0.2.10;    # the Home Assistant host
+    deny all;
+}
+```
+
+Use `location /p/` as well (same settings) for profiles served through the multiplexing gateway. Home Assistant
+then uses `https://hermes.example.lan/v1` with Verify SSL certificate on.
+
 ### Use it in an Assist pipeline
 
 1. **Settings → Voice assistants**, open (or add) an assistant.
@@ -131,7 +164,7 @@ Speak progress only has something to speak if the profile sends commentary: leav
   memory your other conversations use.
 - **The key travels in plain text over `http://`.** On a LAN, anyone who can sniff traffic between Home
   Assistant and Hermes can read the key and the conversation. Put Hermes behind a TLS reverse proxy and use an
-  `https://` URL if that matters on your network.
+  `https://` URL if that matters on your network ([Serving over TLS](#serving-over-tls)).
 - The API key is stored in Home Assistant's config entry storage and redacted in diagnostics downloads. It is
   never logged.
 
@@ -143,7 +176,8 @@ Speak progress only has something to speak if the profile sends commentary: leav
 | "Invalid authentication" | The key must be the profile's `API_SERVER_KEY`. For `/p/<profile>/v1` URLs, the secondary profile's key. Restart the Hermes gateway after changing `.env`. |
 | Assist says "Sorry, I couldn't reach Hermes." | Hermes is down, unreachable, or returned a server error. The Home Assistant log has the details (`custom_components.hermes_conversation`). |
 | Long pause, then an error | The turn ran past the timeout option. Raise it, or give the voice profile fewer slow tools. |
-| Silence while Hermes works | Turn on Speak progress and keep `display.interim_assistant_messages` enabled, and keep the default instructions (or ask for a short sentence before tool use in your own). |
+| Silence while Hermes works | Keep the default instructions (or ask for a short sentence before tool use in your own). For models that send that sentence as commentary, also turn on Speak progress and keep `display.interim_assistant_messages` enabled. |
+| The "One sec" line is spoken only together with the answer | A reverse proxy is buffering the stream (`proxy_buffering off`), or the installed integration is an older copy that did not pass tool calls to Home Assistant. |
 | Replies read out markdown or URLs | Adjust the Instructions option; the model decides the formatting. |
 | Hermes forgets the earlier part of a conversation | Home Assistant starts a new conversation id after about five minutes without a turn, which starts a new Hermes conversation. See [docs/architecture.md](docs/architecture.md#conversations-and-sessions). |
 

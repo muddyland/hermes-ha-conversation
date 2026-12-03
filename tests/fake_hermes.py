@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from aiohttp import web
@@ -57,6 +58,50 @@ def commentary_item(text: str, *, item_id: str = "msg_commentary_1", output_inde
         sse(event, {"type": event, "output_index": output_index, "item": item})
         for event in ("response.output_item.added", "response.output_item.done")
     ]
+
+
+def function_call(name: str, arguments: str, *, call_id: str = "call_1", output_index: int = 1) -> list[bytes]:
+    """A tool call as Hermes reports it: a ``function_call`` item, sent as added + done."""
+    return [
+        sse(
+            event,
+            {
+                "type": event,
+                "output_index": output_index,
+                "item": {
+                    "id": f"fc_{call_id}",
+                    "type": "function_call",
+                    "status": status,
+                    "name": name,
+                    "call_id": call_id,
+                    "arguments": arguments,
+                },
+            },
+        )
+        for event, status in (("response.output_item.added", "in_progress"), ("response.output_item.done", "completed"))
+    ]
+
+
+def function_call_output(output: Any, *, call_id: str = "call_1", output_index: int = 2) -> list[bytes]:
+    """A tool result: a ``function_call_output`` item, sent as added + done.
+
+    ``output`` is a string, or Hermes's list of ``input_text`` parts.
+    """
+    item = {"id": f"fco_{call_id}", "type": "function_call_output", "call_id": call_id, "output": output}
+    return [
+        sse(event, {"type": event, "output_index": output_index, "item": item})
+        for event in ("response.output_item.added", "response.output_item.done")
+    ]
+
+
+def recorded_stream(name: str = "voice_tool_call.sse") -> list[bytes]:
+    """A stream captured from a real Hermes, one frame per list item.
+
+    ``voice_tool_call.sse``: a Claude model says "Let me look that up." as normal text on message item 0,
+    runs ``web_search`` (the tool output is shortened), then adds the answer to the same message item.
+    """
+    raw = (Path(__file__).parent / "fixtures" / name).read_bytes()
+    return [frame + b"\n\n" for frame in raw.split(b"\n\n") if frame.strip()]
 
 
 def completed(text: str = "", status: str = "completed") -> bytes:
