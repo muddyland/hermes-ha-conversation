@@ -41,12 +41,14 @@
         "data": {
           "instructions": "Instructions",
           "speak_progress": "Speak progress messages",
+          "send_context": "Send request context",
           "timeout": "Timeout",
           "conversation_prefix": "Conversation prefix"
         },
         "data_description": {
           "instructions": "Extra system instructions sent with every turn. Leave empty to send none.",
           "speak_progress": "Speak the short lines Hermes writes before using tools (for example 'One sec, I need to check a few things.') instead of staying silent until the final answer.",
+          "send_context": "Tell Hermes which satellite, device and area a voice request came from (with its language), so a job Hermes runs in the background can answer on the same satellite later. Typed requests without a satellite or device send nothing extra.",
           "timeout": "How long to wait for a complete answer, in seconds (10-600).",
           "conversation_prefix": "Hermes keeps history per named conversation, called the prefix followed by the Home Assistant conversation id."
         }

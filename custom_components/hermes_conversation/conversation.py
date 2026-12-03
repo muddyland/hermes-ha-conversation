@@ -6,9 +6,11 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Literal, override
 
 from homeassistant.components import conversation
-from homeassistant.const import CONF_MODEL, MATCH_ALL
+from homeassistant.const import ATTR_FRIENDLY_NAME, CONF_MODEL, MATCH_ALL
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import intent, llm
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -18,6 +20,7 @@ from .const import (
     AUTH_ERROR_SPEECH,
     CONF_CONVERSATION_PREFIX,
     CONF_INSTRUCTIONS,
+    CONF_SEND_CONTEXT,
     CONF_SPEAK_PROGRESS,
     CONF_TIMEOUT,
     DEFAULT_MODEL,
@@ -38,6 +41,38 @@ async def async_setup_entry(
 ) -> None:
     """Set up the Hermes conversation entity."""
     async_add_entities([HermesConversationEntity(config_entry)])
+
+
+def _request_context(hass: HomeAssistant, user_input: conversation.ConversationInput) -> str | None:
+    """Describe where a request came from, or None for a request without a satellite or known device.
+
+    Assist satellites pass their entity id as ``satellite_id`` and their device as ``device_id``. Hermes gets
+    both with names, so a background job can answer later on the same satellite (``assist_satellite.announce``).
+    Parts Home Assistant knows nothing about are left out.
+    """
+    satellite_id = user_input.satellite_id
+    entity = er.async_get(hass).async_get(satellite_id) if satellite_id else None
+    device_id = user_input.device_id or (entity.device_id if entity else None)
+    device = dr.async_get(hass).async_get(device_id) if device_id else None
+
+    area_id = er.async_get_effective_area_id(hass, entity) if entity else None
+    if area_id is None and device:
+        area_id = dr.async_get_effective_area_id(hass, device)
+    area = ar.async_get(hass).async_get_area(area_id) if area_id else None
+
+    parts: list[str] = []
+    if satellite_id:
+        state = hass.states.get(satellite_id)
+        name = state.attributes.get(ATTR_FRIENDLY_NAME) if state else None
+        parts.append(f"Home Assistant satellite {satellite_id}" + (f' ("{name}")' if name else ""))
+    if area:
+        parts.append(f"area {area.name}")
+    if device and (device_name := device.name_by_user or device.name):
+        parts.append(f"device {device_name}")
+    if not parts:
+        return None
+    parts.append(f"language {user_input.language}")
+    return f"Request context: {', '.join(parts)}."
 
 
 def _truncate(text: str, limit: int = TOOL_OUTPUT_MAX_CHARS) -> str:
@@ -132,7 +167,8 @@ class HermesConversationEntity(conversation.ConversationEntity, conversation.Abs
     ) -> conversation.ConversationResult:
         """Send the utterance to Hermes and stream the reply into the chat log."""
         options = {**DEFAULT_OPTIONS, **self.entry.options}
-        instructions = "\n\n".join(filter(None, [options[CONF_INSTRUCTIONS], user_input.extra_system_prompt]))
+        context = _request_context(self.hass, user_input) if options[CONF_SEND_CONTEXT] else None
+        instructions = "\n\n".join(filter(None, [options[CONF_INSTRUCTIONS], user_input.extra_system_prompt, context]))
         events = self.entry.runtime_data.async_stream_response(
             model=self.entry.data.get(CONF_MODEL, DEFAULT_MODEL),
             text=user_input.text,

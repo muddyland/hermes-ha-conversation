@@ -1,7 +1,16 @@
 # Changelog
 
-## 0.1.1 (Unreleased)
+## 0.2.0 (Unreleased)
 
+- Hermes is told where a voice request came from: a `Request context:` line after the instructions names the
+  Assist satellite entity (with its friendly name), its area, its device and the language, for example
+  `Request context: Home Assistant satellite assist_satellite.kitchen_voice_pe_assist_satellite ("Kitchen HA
+  Voice"), area Kitchen, device Kitchen Voice PE, language en.` A job Hermes runs in the background can use
+  the entity id to answer on the same satellite later (`assist_satellite.announce`, `ask_question`,
+  `start_conversation`). The area comes from the satellite entity, or else its device. Unknown parts are left
+  out, and typed requests without a satellite or device get no line at all.
+- New option Send request context (on by default) to switch the line off. Your own instructions and Home
+  Assistant's extra system prompt are sent as before, ahead of the context line.
 - Hermes's tool calls and their results are reported to Home Assistant's chat log as external tool calls.
   Assist only starts streaming text-to-speech after 60 characters or after text followed by a tool call, so
   this is what gets a short acknowledgement ("Let me look that up.") spoken before the tool runs rather than

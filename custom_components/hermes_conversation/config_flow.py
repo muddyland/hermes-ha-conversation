@@ -25,6 +25,7 @@ from .api import HermesAuthError, HermesClient, HermesConnectionError, HermesRes
 from .const import (
     CONF_CONVERSATION_PREFIX,
     CONF_INSTRUCTIONS,
+    CONF_SEND_CONTEXT,
     CONF_SPEAK_PROGRESS,
     CONF_TIMEOUT,
     DEFAULT_MODEL,
@@ -159,6 +160,7 @@ class HermesOptionsFlow(OptionsFlowWithReload):
                     TextSelectorConfig(multiline=True)
                 ),
                 probatio.Required(CONF_SPEAK_PROGRESS, default=options[CONF_SPEAK_PROGRESS]): BooleanSelector(),
+                probatio.Required(CONF_SEND_CONTEXT, default=options[CONF_SEND_CONTEXT]): BooleanSelector(),
                 probatio.Required(CONF_TIMEOUT, default=options[CONF_TIMEOUT]): NumberSelector(
                     NumberSelectorConfig(
                         min=MIN_TIMEOUT, max=MAX_TIMEOUT, step=1, unit_of_measurement="s", mode=NumberSelectorMode.BOX

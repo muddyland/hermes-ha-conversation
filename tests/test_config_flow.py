@@ -15,10 +15,12 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.hermes_conversation.const import (
     CONF_CONVERSATION_PREFIX,
     CONF_INSTRUCTIONS,
+    CONF_SEND_CONTEXT,
     CONF_SPEAK_PROGRESS,
     CONF_TIMEOUT,
     DEFAULT_CONVERSATION_PREFIX,
     DEFAULT_INSTRUCTIONS,
+    DEFAULT_SEND_CONTEXT,
     DEFAULT_SPEAK_PROGRESS,
     DEFAULT_TIMEOUT,
     DOMAIN,
@@ -57,6 +59,7 @@ async def test_user_flow_creates_entry(hass: HomeAssistant, fake: FakeHermes) ->
         CONF_TIMEOUT: DEFAULT_TIMEOUT,
         CONF_CONVERSATION_PREFIX: DEFAULT_CONVERSATION_PREFIX,
         CONF_SPEAK_PROGRESS: DEFAULT_SPEAK_PROGRESS,
+        CONF_SEND_CONTEXT: DEFAULT_SEND_CONTEXT,
     }
     assert result["result"].unique_id == fake.url
 
@@ -144,6 +147,7 @@ async def test_options_flow(hass: HomeAssistant, fake: FakeHermes) -> None:
     assert result["step_id"] == "init"
     schema_defaults = {str(key): key.default() for key in result["data_schema"].schema if hasattr(key, "default")}
     assert schema_defaults[CONF_SPEAK_PROGRESS] is True
+    assert schema_defaults[CONF_SEND_CONTEXT] is True
     assert schema_defaults[CONF_TIMEOUT] == DEFAULT_TIMEOUT
 
     new_options = {
@@ -151,6 +155,7 @@ async def test_options_flow(hass: HomeAssistant, fake: FakeHermes) -> None:
         CONF_TIMEOUT: 30,
         CONF_CONVERSATION_PREFIX: "kitchen-speaker",
         CONF_SPEAK_PROGRESS: False,
+        CONF_SEND_CONTEXT: False,
     }
     result = await hass.config_entries.options.async_configure(result["flow_id"], new_options)
     assert result["type"] is FlowResultType.CREATE_ENTRY
