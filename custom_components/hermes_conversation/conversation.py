@@ -9,11 +9,11 @@ from homeassistant.components import conversation
 from homeassistant.const import CONF_MODEL, MATCH_ALL
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
-from homeassistant.helpers import intent
+from homeassistant.helpers import intent, llm
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import HermesConfigEntry
-from .api import HermesAuthError, HermesConnectionError, HermesError
+from .api import HermesAuthError, HermesConnectionError, HermesError, StreamEvent, TextDelta, ToolCall, ToolOutput
 from .const import (
     AUTH_ERROR_SPEECH,
     CONF_CONVERSATION_PREFIX,
@@ -25,7 +25,9 @@ from .const import (
     DOMAIN,
     ERROR_SPEECH,
     LOGGER,
+    NO_ANSWER_SPEECH,
     RESPONSE_ERROR_SPEECH,
+    TOOL_OUTPUT_MAX_CHARS,
 )
 
 
@@ -38,11 +40,51 @@ async def async_setup_entry(
     async_add_entities([HermesConversationEntity(config_entry)])
 
 
-async def _transform_stream(text: AsyncIterator[str]) -> AsyncGenerator[conversation.AssistantContentDeltaDict]:
-    """Turn Hermes text pieces into chat log deltas: one assistant message."""
+def _truncate(text: str, limit: int = TOOL_OUTPUT_MAX_CHARS) -> str:
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+async def _transform_stream(
+    events: AsyncIterator[StreamEvent],
+) -> AsyncGenerator[conversation.AssistantContentDeltaDict | conversation.ToolResultContentDeltaDict]:
+    """Turn Hermes stream events into chat log deltas.
+
+    Hermes runs its tools itself, so they are reported as external tool calls: the call joins the current
+    assistant message, its output becomes a tool result, and the text after it starts a new assistant
+    message. Assist starts streaming TTS when text is followed by a tool call, so a short acknowledgement
+    is spoken while the tool runs rather than when the answer arrives.
+    """
     yield {"role": "assistant"}
-    async for piece in text:
-        yield {"content": piece}
+    after_tool_result = False
+    async for event in events:
+        match event:
+            case ToolOutput(call_id=call_id, name=name, output=output):
+                yield {
+                    "role": "tool_result",
+                    "tool_call_id": call_id,
+                    "tool_name": name,
+                    "result": llm.ToolResult(data={"output": _truncate(output)}),
+                }
+                after_tool_result = True
+                continue
+            case ToolCall(call_id=call_id, name=name, arguments=arguments):
+                delta: conversation.AssistantContentDeltaDict = {
+                    "tool_calls": [llm.ToolInput(id=call_id, tool_name=name, tool_args=arguments, external=True)]
+                }
+            case TextDelta(text=text):
+                if after_tool_result:
+                    # Text after a tool starts a new message; HA adds the space between messages itself.
+                    if not (text := text.lstrip()):
+                        continue
+                delta = {"content": text}
+        if after_tool_result:
+            yield {"role": "assistant"}
+            after_tool_result = False
+        yield delta
+    if after_tool_result:
+        # Ending on a tool result is not a valid turn for HA (async_get_result_from_chat_log raises).
+        yield {"role": "assistant"}
+        yield {"content": NO_ANSWER_SPEECH}
 
 
 class HermesConversationEntity(conversation.ConversationEntity, conversation.AbstractConversationAgent):
@@ -91,7 +133,7 @@ class HermesConversationEntity(conversation.ConversationEntity, conversation.Abs
         """Send the utterance to Hermes and stream the reply into the chat log."""
         options = {**DEFAULT_OPTIONS, **self.entry.options}
         instructions = "\n\n".join(filter(None, [options[CONF_INSTRUCTIONS], user_input.extra_system_prompt]))
-        text = self.entry.runtime_data.async_stream_response(
+        events = self.entry.runtime_data.async_stream_response(
             model=self.entry.data.get(CONF_MODEL, DEFAULT_MODEL),
             text=user_input.text,
             conversation=f"{options[CONF_CONVERSATION_PREFIX]}-{chat_log.conversation_id}",
@@ -100,7 +142,7 @@ class HermesConversationEntity(conversation.ConversationEntity, conversation.Abs
             timeout=options[CONF_TIMEOUT],
         )
         try:
-            async for _content in chat_log.async_add_delta_content_stream(self.entity_id, _transform_stream(text)):
+            async for _content in chat_log.async_add_delta_content_stream(self.entity_id, _transform_stream(events)):
                 pass
         except HermesError as err:
             return self._error_result(user_input, chat_log, err)

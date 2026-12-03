@@ -73,9 +73,11 @@ hermes -p voice config set agent.max_turns 10      # optional: caps tool loops p
   details, and get approval. Then write it to `SOUL.md` in the directory of
   `hermes -p voice config path`. This replaces the cloned persona.
 - **Acknowledge before tools.** SOUL.voice.md tells the model to say one short line ("One sec, I
-  need to check a few things.") before its first tool call. The integration's `speak_progress`
-  option (default on) speaks Hermes's commentary-phase text, so that line plays as soon as the
-  model writes it. This depends on `display.interim_assistant_messages` (default true). Check it:
+  need to check a few things.") before its first tool call. How that line reaches HA depends on the
+  model. Claude models write it as normal answer text right before the tool call, in the same
+  message as the answer, so it is spoken whatever `speak_progress` says. Other models may send it
+  as a separate `"phase": "commentary"` item; the integration's `speak_progress` option (default
+  on) speaks those, which depends on `display.interim_assistant_messages` (default true). Check it:
   `hermes -p voice config get display.interim_assistant_messages`.
 
 Done when `tools list --platform api_server` shows only the intended toolsets and SOUL.md is the
@@ -130,6 +132,17 @@ grep -E '^API_SERVER_(ENABLED|HOST|PORT)=' "$(hermes config env-path)"   # env v
 
 With a LAN bind, allow only HA's IP through the firewall, for example
 `sudo ufw allow from <HA-IP> to any port 8642 proto tcp`.
+
+**TLS (preferred when the host has a cert).** The API server has no TLS option of its own. Bind
+the voice API to `127.0.0.1:<port+1>` and put an nginx `server` block on the public port in front
+of it, using the host's existing cert. Use `proxy_buffering off` (replies are SSE; buffered, the
+"One sec…" line arrives with the answer), `proxy_read_timeout 660s` (integration timeout max 600 s),
+and `allow <HA-IP>; allow <host-IP>; deny all;` instead of a firewall rule. On the Hermes host
+(LabPatch server `hermes-agent`, no AI shell by default) ask `propose_shell_access` for just the
+conf path in `sites-enabled/` plus `nginx -t` and `systemctl reload nginx`. Write the file
+straight into `sites-enabled/`, because a `sudo ln -s` rule is flagged as effectively root. Check
+that certbot's deploy hook reloads nginx so renewals reach the new block. HA then uses
+`https://<cert-name>:<port>/v1` with Verify SSL on.
 
 **d. Restart, with the user's agreement, in their shell.**
 
@@ -194,8 +207,17 @@ Done when an Assist question that is not a device command gets a spoken answer f
   `agent.max_turns` small.
 - **Acknowledgement lost:** if `display.interim_assistant_messages` is false for the profile, or
   `display.platforms.api_server.interim_assistant_messages` is false (the per-platform value wins),
-  Hermes installs no commentary callback. The "One sec…" line never reaches the API server, so
-  `speak_progress` has nothing to say.
+  Hermes installs no commentary callback. For models that send the "One sec…" line as
+  commentary it never reaches the API server, so `speak_progress` has nothing to say. Models that
+  write it as normal text (Claude) are not affected.
+- **Ack spoken only together with the answer:** HA's Assist pipeline starts streaming TTS only
+  once the reply passes 60 characters, or when text is followed by a tool call. A short ack
+  ("Let me look that up.", 20 characters) on its own waits for more text, which arrives only
+  after the tool. The integration reports Hermes's tool calls to HA's chat log as external tool
+  calls, so text followed by a tool call starts TTS at once. If the ack still comes late, check
+  that the Hermes stream has a `function_call` item right after the ack text (`curl -N` a
+  `/v1/responses` request with `"stream": true`), and that the installed integration is this
+  version (older copies only passed text to HA).
 - **Throwaway tests:** a `HERMES_HOME` inside `~/.hermes`, or an empty one, resolves to the
   **live** root, so `hermes profile create` lands in the real install. To test a flow, use
   `env -i PATH=… HOME=<tmpdir> hermes …` with the tmpdir outside `~/.hermes`.

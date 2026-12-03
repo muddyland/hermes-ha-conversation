@@ -7,7 +7,7 @@ from homeassistant.components import conversation
 from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.const import MATCH_ALL
 from homeassistant.core import Context, HomeAssistant
-from homeassistant.helpers import chat_session, intent
+from homeassistant.helpers import chat_session, intent, llm
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.hermes_conversation.const import (
@@ -15,6 +15,7 @@ from custom_components.hermes_conversation.const import (
     DEFAULT_INSTRUCTIONS,
     DOMAIN,
     ERROR_SPEECH,
+    NO_ANSWER_SPEECH,
     RESPONSE_ERROR_SPEECH,
 )
 
@@ -24,7 +25,10 @@ from .fake_hermes import (
     commentary_item,
     completed,
     failed,
+    function_call,
+    function_call_output,
     message_added,
+    recorded_stream,
     simple_stream,
     text_delta,
 )
@@ -34,6 +38,157 @@ ENTITY_ID = "conversation.hermes_agent"
 
 async def _converse(hass: HomeAssistant, text: str = "What's the weather?", conversation_id: str | None = None):
     return await conversation.async_converse(hass, text, conversation_id, Context(), agent_id=ENTITY_ID)
+
+
+async def _converse_listening(hass: HomeAssistant, text: str = "What's the weather?"):
+    """Converse with a chat log delta listener attached, as Assist's pipeline does.
+
+    Returns the result, the deltas the listener saw and the chat log content of this turn.
+    """
+    deltas: list[dict] = []
+    with (
+        chat_session.async_get_chat_session(hass, context=Context()) as session,
+        conversation.async_get_chat_log(
+            hass, session, chat_log_delta_listener=lambda _log, delta: deltas.append(delta)
+        ) as chat_log,
+    ):
+        result = await _converse(hass, text, session.conversation_id)
+        turn = chat_log.content[[c.role for c in chat_log.content].index("user") + 1 :]
+    return result, deltas, turn
+
+
+ANSWER = (
+    "Tomorrow, Friday, Amsterdam looks grey and overcast, possibly misty, with light winds. The high will be "
+    "about eight or nine degrees. Forecasts disagree on the overnight low, which could be anywhere from three "
+    "to six degrees."
+)
+CALL_ID = "toolu_0178nbb9rGNXBN9emv35ZcFp"
+
+
+async def test_tool_call_reaches_chat_log_between_ack_and_answer(
+    hass: HomeAssistant, fake: FakeHermes, setup_entry: MockConfigEntry
+) -> None:
+    """The recorded stream: ack text, then an external tool call, then its result, then the answer.
+
+    Assist starts streaming TTS once it has seen text followed by a delta with tool_calls, so the short
+    acknowledgement is spoken while Hermes runs the tool instead of after the answer arrives.
+    """
+    fake.stream = recorded_stream()
+    result, deltas, turn = await _converse_listening(hass, "Weather in Amsterdam tomorrow?")
+    ack, tool_result, answer = turn
+
+    tool_input = llm.ToolInput(
+        id=CALL_ID,
+        tool_name="web_search",
+        tool_args={"query": "Amsterdam weather forecast December 4 2026"},
+        external=True,
+    )
+    assert deltas[:3] == [{"role": "assistant"}, {"content": "Let me look that up."}, {"tool_calls": [tool_input]}]
+    assert deltas[3]["role"] == "tool_result"
+    assert (deltas[3]["tool_call_id"], deltas[3]["tool_name"]) == (CALL_ID, "web_search")
+    assert deltas[4:] == [{"role": "assistant"}, {"content": ANSWER}]
+
+    assert isinstance(ack, conversation.AssistantContent)
+    assert (ack.content, ack.tool_calls) == ("Let me look that up.", [tool_input])
+    assert isinstance(tool_result, conversation.ToolResultContent)
+    output = tool_result.result.data["output"]
+    assert output.startswith('{\n  "success": true') and output.endswith("…") and len(output) == 501
+    assert tool_result.result.error is False
+    assert isinstance(answer, conversation.AssistantContent) and answer.content == ANSWER
+
+    assert result.response.response_type is intent.IntentResponseType.ACTION_DONE
+    assert result.response.speech["plain"]["speech"] == ANSWER
+
+
+@pytest.mark.parametrize(
+    ("completed_text", "speech"),
+    [
+        ("Let me look that up.", NO_ANSWER_SPEECH),
+        ("Let me look that up. It is sunny.", "It is sunny."),
+    ],
+)
+async def test_stream_ending_right_after_a_tool_still_gives_spoken_answer(
+    hass: HomeAssistant, fake: FakeHermes, setup_entry: MockConfigEntry, completed_text: str, speech: str
+) -> None:
+    """No text after the tool output: the unstreamed rest of response.completed, else a short fallback.
+
+    Without it the chat log would end in a tool result, which async_get_result_from_chat_log rejects.
+    """
+    fake.stream = [
+        message_added(output_index=0),
+        text_delta("Let me look that up.", output_index=0),
+        *function_call("web_search", '{"query": "weather"}'),
+        *function_call_output("sunny"),
+        completed(completed_text),
+    ]
+    result, deltas, turn = await _converse_listening(hass)
+    assert result.response.response_type is intent.IntentResponseType.ACTION_DONE
+    assert result.response.speech["plain"]["speech"] == speech
+    assert deltas[-2:] == [{"role": "assistant"}, {"content": speech}]
+    assert [c.role for c in turn] == ["assistant", "tool_result", "assistant"]
+
+
+async def test_tools_without_text_before_them_and_one_after_another(
+    hass: HomeAssistant, fake: FakeHermes, setup_entry: MockConfigEntry
+) -> None:
+    """No ack: the first message holds only the tool call. A second tool gets its own message."""
+    fake.stream = [
+        *function_call("web_search", '{"query": "rain"}', call_id="a", output_index=0),
+        *function_call_output("Light rain.", call_id="a", output_index=1),
+        *function_call("ha_get_state", "not json", call_id="b", output_index=2),
+        *function_call_output("above_horizon", call_id="b", output_index=3),
+        message_added(output_index=4),
+        text_delta("  ", output_index=4),
+        text_delta("Rain, and the sun is up.", output_index=4),
+        completed("  Rain, and the sun is up."),
+    ]
+    result, deltas, turn = await _converse_listening(hass)
+
+    call_a = llm.ToolInput(id="a", tool_name="web_search", tool_args={"query": "rain"}, external=True)
+    call_b = llm.ToolInput(id="b", tool_name="ha_get_state", tool_args={"raw": "not json"}, external=True)
+    assert [(c.role, getattr(c, "content", None), getattr(c, "tool_calls", None)) for c in turn] == [
+        ("assistant", None, [call_a]),
+        ("tool_result", None, None),
+        ("assistant", None, [call_b]),
+        ("tool_result", None, None),
+        ("assistant", "Rain, and the sun is up.", None),
+    ]
+    assert [d.get("role") or next(iter(d)) for d in deltas] == [
+        "assistant",
+        "tool_calls",
+        "tool_result",
+        "assistant",
+        "tool_calls",
+        "tool_result",
+        "assistant",
+        "content",
+    ]
+    assert result.response.speech["plain"]["speech"] == "Rain, and the sun is up."
+
+
+async def test_spoken_commentary_comes_before_the_tool_call(
+    hass: HomeAssistant, fake: FakeHermes, setup_entry: MockConfigEntry
+) -> None:
+    """Models that write commentary items: with speak_progress on it is the text that precedes the tool."""
+    fake.stream = [
+        *commentary_item("One sec.", output_index=0),
+        *function_call("web_search", "{}", output_index=1),
+        *function_call_output("sunny", output_index=2),
+        message_added(output_index=3),
+        text_delta("It's sunny.", output_index=3),
+        completed("It's sunny."),
+    ]
+    result, deltas, _turn = await _converse_listening(hass)
+    assert [d.get("role") or next(iter(d)) for d in deltas] == [
+        "assistant",
+        "content",
+        "tool_calls",
+        "tool_result",
+        "assistant",
+        "content",
+    ]
+    assert deltas[1] == {"content": "One sec.\n"}
+    assert result.response.speech["plain"]["speech"] == "It's sunny."
 
 
 async def test_entity_properties(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:

@@ -33,3 +33,7 @@ DEFAULT_OPTIONS: Final[dict[str, Any]] = {
 ERROR_SPEECH: Final = "Sorry, I couldn't reach Hermes."
 AUTH_ERROR_SPEECH: Final = "Sorry, Hermes rejected my API key. Please re-authenticate the integration."
 RESPONSE_ERROR_SPEECH: Final = "Sorry, Hermes ran into a problem answering that."
+NO_ANSWER_SPEECH: Final = "Hermes finished without saying anything more."
+
+# Hermes's tool output is kept in Home Assistant's chat log only for display and debugging.
+TOOL_OUTPUT_MAX_CHARS: Final = 500

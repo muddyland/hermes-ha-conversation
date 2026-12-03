@@ -34,16 +34,19 @@ imports), `conversation.py` the conversation entity, `config_flow.py` setup and 
    profile's own system prompt, it does not replace it.
 4. Hermes runs the turn: model calls, tool calls, more model calls. It streams Server-Sent Events while it
    works.
-5. The entity feeds text deltas into the chat log as they arrive (`chat_log.async_add_delta_content_stream`).
-   The entity declares streaming support, so the pipeline can start text-to-speech on the first sentences
-   while Hermes is still producing the rest.
+5. The entity feeds text deltas and Hermes's tool calls into the chat log as they arrive
+   (`chat_log.async_add_delta_content_stream`). The entity declares streaming support, so the pipeline can
+   start text-to-speech on the first sentences while Hermes is still producing the rest (see
+   [Tool calls and streaming text-to-speech](#tool-calls-and-streaming-text-to-speech)).
 6. When the stream completes, the entity builds the result from the chat log
    (`conversation.async_get_result_from_chat_log`). If the reply ends with a question, Home Assistant marks
    the conversation as continuing, and satellites that support it listen again without a wake word.
 
 ## SSE handling
 
-The response is `text/event-stream`. The parser in `api.py` works line by line:
+The response is `text/event-stream`. The parser in `api.py` works line by line and turns the events into
+`TextDelta` (text to speak), `ToolCall` (call id, tool name, arguments) and `ToolOutput` (call id, tool name,
+output text), in stream order:
 
 - `event: <name>` sets the event type, `data: <json>` lines are collected (several `data:` lines are joined
   with newlines, as SSE specifies), and a blank line ends the event.
@@ -62,16 +65,55 @@ The response is `text/event-stream`. The parser in `api.py` works line by line:
   Hermes never merges commentary into the final answer item, so this is a clean split. Commentary exists
   only while the profile's `display.interim_assistant_messages` is enabled for the API server (the default);
   with it disabled there is nothing to speak and the option has no effect.
-- `response.completed` ends the stream.
+- A `function_call` output item (`response.output_item.added`, then `.done`) is a tool Hermes runs: it
+  becomes one `ToolCall` per `call_id`, on whichever of the two events arrives first. `arguments` is a JSON
+  string; if it does not parse to an object it is passed on as `{"raw": "<the string>"}`.
+- A `function_call_output` item is that tool's result: one `ToolOutput` per `call_id`, with the text of its
+  `input_text` parts (or the string itself) and the name of the matching call.
+- With Claude models the acknowledgement before a tool is not commentary: it is ordinary text on the answer
+  message (`output_index` 0), then the `function_call` and `function_call_output` items, then more text
+  deltas on the same message item with the answer.
+- `response.completed` ends the stream. Its `output` holds the full answer text; whatever part of it was
+  not streamed as deltas is emitted then (all of it if nothing was streamed). If it does not continue the
+  streamed text, nothing is added.
 - `response.failed`, `response.cancelled` and `error` raise `HermesResponseError` with the message from the
   event. A turn Hermes stopped at its iteration budget completes with `status: "incomplete"` and still carries
   a usable wrap-up, so it is treated as an answer.
-- Other events (function call items, reasoning summaries, `response.created`, `.done` events) are not
-  spoken and are ignored.
+- Other events (reasoning summaries, `response.created`, other `.done` events) are ignored.
 
 If the server answers with `Content-Type: application/json` instead of a stream, the client reads the
 non-streaming response body and takes the text of the assistant `message` output items, applying the same
 commentary rule.
+
+## Tool calls and streaming text-to-speech
+
+Home Assistant's Assist pipeline (`assist_pipeline/default_pipeline.py`, `STREAM_RESPONSE_CHARS = 60` in
+2026.12) does not stream every reply to text-to-speech. It listens to the chat log deltas and starts
+streaming only once the assistant text passes 60 characters, or when a delta with `tool_calls` arrives after
+some text. Until then it waits and speaks the whole reply at the end. A short acknowledgement such as "Let me
+look that up." (20 characters) followed by a 20 second web search would therefore only be heard together with
+the answer.
+
+So `conversation.py` reports Hermes's tools to the chat log the way Home Assistant expects for tools an
+agent runs itself:
+
+- `ToolCall` → `{"tool_calls": [llm.ToolInput(id=call_id, tool_name=..., tool_args=..., external=True)]}`,
+  part of the current assistant message. `external=True` tells the chat log not to run the tool (there is no
+  LLM API on the chat log, and none is needed for external calls).
+- `ToolOutput` → `{"role": "tool_result", "tool_call_id": ..., "tool_name": ..., "result":
+  llm.ToolResult(data={"output": ...})}`, with the output cut to 500 characters. It is only kept for the chat
+  log display and debugging; Hermes keeps the real history.
+- Text after a tool result starts a new assistant message (`{"role": "assistant"}`), with leading whitespace
+  removed. The pipeline puts a space between assistant messages itself.
+
+Text, then a tool call, is what makes the pipeline start streaming, so the acknowledgement is spoken while
+Hermes is still working. The turn's result (`conversation.async_get_result_from_chat_log`) is the last
+assistant message, the answer after the last tool; the earlier text was already spoken by the stream.
+
+`async_get_result_from_chat_log` raises if the chat log ends with a tool result. If Hermes finishes right
+after a tool with no further text (and none in `response.completed` that was not streamed), the entity adds
+a last assistant message, "Hermes finished without saying anything more.", so the turn still has a spoken
+result.
 
 ## Conversations and sessions
 

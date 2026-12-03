@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import aiohttp
 import pytest
@@ -14,6 +15,9 @@ from custom_components.hermes_conversation.api import (
     HermesResponseError,
     ResponseStreamReader,
     SSEParser,
+    TextDelta,
+    ToolCall,
+    ToolOutput,
     normalize_url,
 )
 
@@ -23,7 +27,10 @@ from .fake_hermes import (
     commentary_item,
     completed,
     failed,
+    function_call,
+    function_call_output,
     message_added,
+    recorded_stream,
     simple_stream,
     sse,
     text_delta,
@@ -58,13 +65,18 @@ def test_sse_parser_skips_events_without_data_and_strips_one_space() -> None:
 # --- Hermes Responses event handling -------------------------------------------------------------
 
 
-def _feed(reader: ResponseStreamReader, frames: list[bytes]) -> str:
+def _events(reader: ResponseStreamReader, frames: list[bytes]) -> list[TextDelta | ToolCall | ToolOutput]:
     parser = SSEParser()
     out = []
     for frame in frames:
         for event, data in parser.feed(frame):
             out += reader.handle(event, data)
-    return "".join(out)
+    return out
+
+
+def _feed(reader: ResponseStreamReader, frames: list[bytes]) -> str:
+    """Only the text the reader emits."""
+    return "".join(event.text for event in _events(reader, frames) if isinstance(event, TextDelta))
 
 
 def test_reader_yields_text_deltas_and_stops_at_completed() -> None:
@@ -73,6 +85,97 @@ def test_reader_yields_text_deltas_and_stops_at_completed() -> None:
     frames = [b": keepalive\n\n", *simple_stream("Hi", " there."), text_delta("late")]
     assert _feed(reader, frames) == "Hi there."
     assert reader.done
+
+
+def test_reader_reports_tool_call_and_output_between_text_of_recorded_stream() -> None:
+    """A real Hermes stream: the acknowledgement, the tool call, its output, then the answer, in order."""
+    events = _events(ResponseStreamReader(), recorded_stream())
+
+    call_id = "toolu_0178nbb9rGNXBN9emv35ZcFp"
+    assert events[:2] == [
+        TextDelta("Let me look that up."),
+        ToolCall(call_id, "web_search", {"query": "Amsterdam weather forecast December 4 2026"}),
+    ]
+    assert isinstance(events[2], ToolOutput)
+    assert (events[2].call_id, events[2].name) == (call_id, "web_search")
+    assert json.loads(events[2].output)["success"] is True
+    assert events[3:] == [
+        TextDelta(
+            "\n\nTomorrow, Friday, Amsterdam looks grey and overcast, possibly misty, with light winds. The high "
+            "will be about eight or nine degrees. Forecasts disagree on the overnight low, which could be anywhere "
+            "from three to six degrees."
+        )
+    ]
+
+
+def test_reader_reports_each_tool_once_even_without_text_before_it() -> None:
+    """Parallel tool calls with no text first: each call and output once (added and done both arrive)."""
+    frames = [
+        *function_call("web_search", '{"query": "rain"}', call_id="a", output_index=0),
+        *function_call("ha_get_state", '{"entity_id": "sun.sun"}', call_id="b", output_index=1),
+        *function_call_output("Light rain tomorrow.", call_id="a", output_index=2),
+        *function_call_output([{"type": "input_text", "text": "above_horizon"}], call_id="b", output_index=3),
+        message_added(output_index=4),
+        text_delta("Rain, and the sun is up.", output_index=4),
+        completed("Rain, and the sun is up."),
+    ]
+    assert _events(ResponseStreamReader(), frames) == [
+        ToolCall("a", "web_search", {"query": "rain"}),
+        ToolCall("b", "ha_get_state", {"entity_id": "sun.sun"}),
+        ToolOutput("a", "web_search", "Light rain tomorrow."),
+        ToolOutput("b", "ha_get_state", "above_horizon"),
+        TextDelta("Rain, and the sun is up."),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ("not json", {"raw": "not json"}),
+        ('["a list"]', {"raw": '["a list"]'}),
+        ("", {}),
+        ({"already": "parsed"}, {"already": "parsed"}),
+    ],
+)
+def test_reader_keeps_tool_arguments_that_are_not_a_json_object_as_raw(arguments, expected) -> None:
+    """Arguments are a dict for Home Assistant; anything that does not parse to one is passed as raw."""
+    item = {"type": "function_call", "name": "terminal", "call_id": "c", "arguments": arguments}
+    frame = sse("response.output_item.added", {"output_index": 0, "item": item})
+    assert _events(ResponseStreamReader(), [frame]) == [ToolCall("c", "terminal", expected)]
+
+
+def test_reader_tool_output_of_unknown_call_and_odd_output() -> None:
+    """An output whose call was never seen gets the name 'unknown'; non-text output is JSON encoded."""
+    frames = [*function_call_output({"ok": True}, call_id="x"), *function_call_output(None, call_id="y")]
+    assert _events(ResponseStreamReader(), frames) == [
+        ToolOutput("x", "unknown", '{"ok": true}'),
+        ToolOutput("y", "unknown", ""),
+    ]
+
+
+def test_reader_speaks_completed_text_that_was_not_streamed_after_a_tool() -> None:
+    """If the answer after a tool only shows up in response.completed, the part not yet spoken is emitted."""
+    frames = [
+        message_added(output_index=0),
+        text_delta("Let me look that up.", output_index=0),
+        *function_call("web_search", "{}"),
+        *function_call_output("sunny"),
+        completed("Let me look that up. It is sunny."),
+    ]
+    assert _feed(ResponseStreamReader(), frames) == "Let me look that up. It is sunny."
+
+
+def test_reader_does_not_repeat_streamed_text_when_stream_ends_after_a_tool() -> None:
+    """A stream that ends right after a tool output adds nothing; the ack is not spoken twice."""
+    frames = [
+        message_added(output_index=0),
+        text_delta("Let me look that up.", output_index=0),
+        *function_call("web_search", "{}"),
+        *function_call_output("sunny"),
+        completed("Let me look that up."),
+    ]
+    events = _events(ResponseStreamReader(), frames)
+    assert [type(event) for event in events] == [TextDelta, ToolCall, ToolOutput]
 
 
 def test_reader_skips_commentary_when_speak_progress_off() -> None:
@@ -165,6 +268,12 @@ def test_reader_falls_back_to_completed_output_when_no_deltas() -> None:
     assert _feed(reader, [completed("Only at the end.")]) == "Only at the end."
 
 
+def test_reader_ignores_completed_text_that_does_not_continue_the_streamed_text() -> None:
+    """When response.completed disagrees with what was streamed, nothing is repeated or added."""
+    frames = [message_added(), text_delta("Hi there."), completed("Something else entirely.")]
+    assert _feed(ResponseStreamReader(), frames) == "Hi there."
+
+
 @pytest.mark.parametrize(
     ("frame", "message"),
     [
@@ -223,7 +332,8 @@ def test_normalize_url(raw: str, expected: str) -> None:
 async def _collect(client: HermesClient, **kwargs) -> str:
     params = {"model": "hermes-agent", "text": "hi", "conversation": "homeassistant-abc", "instructions": "be brief"}
     params.update(kwargs)
-    return "".join([chunk async for chunk in client.async_stream_response(**params)])
+    events = [event async for event in client.async_stream_response(**params)]
+    return "".join(event.text for event in events if isinstance(event, TextDelta))
 
 
 async def test_client_lists_models_with_bearer_auth(fake: FakeHermes) -> None:
