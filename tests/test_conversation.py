@@ -83,13 +83,18 @@ async def test_tool_call_reaches_chat_log_between_ack_and_answer(
         tool_args={"query": "Amsterdam weather forecast December 4 2026"},
         external=True,
     )
-    assert deltas[:3] == [{"role": "assistant"}, {"content": "Let me look that up."}, {"tool_calls": [tool_input]}]
-    assert deltas[3]["role"] == "tool_result"
-    assert (deltas[3]["tool_call_id"], deltas[3]["tool_name"]) == (CALL_ID, "web_search")
-    assert deltas[4:] == [{"role": "assistant"}, {"content": ANSWER}]
+    assert deltas[:4] == [
+        {"role": "assistant"},
+        {"content": "Let me look that up."},
+        {"content": "\n\n"},
+        {"tool_calls": [tool_input]},
+    ]
+    assert deltas[4]["role"] == "tool_result"
+    assert (deltas[4]["tool_call_id"], deltas[4]["tool_name"]) == (CALL_ID, "web_search")
+    assert deltas[5:] == [{"role": "assistant"}, {"content": ANSWER}]
 
     assert isinstance(ack, conversation.AssistantContent)
-    assert (ack.content, ack.tool_calls) == ("Let me look that up.", [tool_input])
+    assert (ack.content, ack.tool_calls) == ("Let me look that up.\n\n", [tool_input])
     assert isinstance(tool_result, conversation.ToolResultContent)
     output = tool_result.result.data["output"]
     assert output.startswith('{\n  "success": true') and output.endswith("…") and len(output) == 501
@@ -182,13 +187,33 @@ async def test_spoken_commentary_comes_before_the_tool_call(
     assert [d.get("role") or next(iter(d)) for d in deltas] == [
         "assistant",
         "content",
+        "content",
         "tool_calls",
         "tool_result",
         "assistant",
         "content",
     ]
-    assert deltas[1] == {"content": "One sec.\n"}
+    assert deltas[1:3] == [{"content": "One sec.\n"}, {"content": "\n"}]
     assert result.response.speech["plain"]["speech"] == "It's sunny."
+
+
+async def test_ack_is_released_by_streaming_tts_before_the_tool_runs(
+    hass: HomeAssistant, fake: FakeHermes, setup_entry: MockConfigEntry
+) -> None:
+    """Feed the text Assist has queued for TTS when the tool call arrives through the sentence splitter.
+
+    Home Assistant Cloud and Wyoming TTS split streamed text with sentence_stream, which keeps the last
+    sentence until the next one starts or a blank line follows. The ack must come out at the tool call,
+    not when the answer starts.
+    """
+    sentence_stream = pytest.importorskip("sentence_stream")
+    fake.stream = recorded_stream()
+    _result, deltas, _turn = await _converse_listening(hass, "Weather in Amsterdam tomorrow?")
+    before_tool = deltas[: next(i for i, d in enumerate(deltas) if "tool_calls" in d)]
+
+    detector = sentence_stream.SentenceBoundaryDetector()
+    released = [s for d in before_tool if (text := d.get("content")) for s in detector.add_chunk(text)]
+    assert [s.strip() for s in released] == ["Let me look that up."]
 
 
 async def test_entity_properties(hass: HomeAssistant, setup_entry: MockConfigEntry) -> None:

@@ -79,6 +79,18 @@ def _truncate(text: str, limit: int = TOOL_OUTPUT_MAX_CHARS) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
+def _paragraph_break(text: str) -> str:
+    """What to append to text before a tool call so streaming TTS speaks it right away.
+
+    Streaming TTS engines split text with sentence_stream's SentenceBoundaryDetector (Home Assistant Cloud,
+    Wyoming). It holds a sentence back until the next one starts or a blank line follows, so without the
+    blank line the acknowledgement would wait in the TTS buffer until the answer's first word arrives.
+    """
+    if text.endswith("\n\n"):
+        return ""
+    return "\n" if text.endswith("\n") else "\n\n"
+
+
 async def _transform_stream(
     events: AsyncIterator[StreamEvent],
 ) -> AsyncGenerator[conversation.AssistantContentDeltaDict | conversation.ToolResultContentDeltaDict]:
@@ -87,10 +99,12 @@ async def _transform_stream(
     Hermes runs its tools itself, so they are reported as external tool calls: the call joins the current
     assistant message, its output becomes a tool result, and the text after it starts a new assistant
     message. Assist starts streaming TTS when text is followed by a tool call, so a short acknowledgement
-    is spoken while the tool runs rather than when the answer arrives.
+    is spoken while the tool runs rather than when the answer arrives. Text right before a tool call ends
+    with a blank line, so the TTS engine releases it at once (see ``_paragraph_break``).
     """
     yield {"role": "assistant"}
     after_tool_result = False
+    message_text = ""  # text of the current assistant message so far
     async for event in events:
         match event:
             case ToolOutput(call_id=call_id, name=name, output=output):
@@ -103,6 +117,9 @@ async def _transform_stream(
                 after_tool_result = True
                 continue
             case ToolCall(call_id=call_id, name=name, arguments=arguments):
+                if not after_tool_result and message_text.strip() and (gap := _paragraph_break(message_text)):
+                    message_text += gap
+                    yield {"content": gap}
                 delta: conversation.AssistantContentDeltaDict = {
                     "tool_calls": [llm.ToolInput(id=call_id, tool_name=name, tool_args=arguments, external=True)]
                 }
@@ -115,6 +132,9 @@ async def _transform_stream(
         if after_tool_result:
             yield {"role": "assistant"}
             after_tool_result = False
+            message_text = ""
+        if text_part := delta.get("content"):
+            message_text += text_part
         yield delta
     if after_tool_result:
         # Ending on a tool result is not a valid turn for HA (async_get_result_from_chat_log raises).

@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.2.0 (Unreleased)
+## 0.2.1 (Unreleased)
+
+- The acknowledgement before a tool call ("Let me look that up.") is now spoken while the tool runs with
+  streaming text-to-speech engines such as Home Assistant Cloud and Wyoming. These engines split text into
+  sentences with sentence_stream, which holds a sentence back until the next one starts or a blank line
+  follows, so the acknowledgement used to wait until the first word of the answer arrived. Text right before
+  a tool call now ends with a blank line, which releases it at once.
+
+## 0.2.0
 
 - Hermes is told where a voice request came from: a `Request context:` line after the instructions names the
   Assist satellite entity (with its friendly name), its area, its device and the language, for example
