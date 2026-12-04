@@ -218,6 +218,12 @@ Done when an Assist question that is not a device command gets a spoken answer f
   that the Hermes stream has a `function_call` item right after the ack text (`curl -N` a
   `/v1/responses` request with `"stream": true`), and that the installed integration is this
   version (older copies only passed text to HA).
+- **Ack still held back by the TTS engine:** streaming TTS engines (Home Assistant Cloud, Wyoming)
+  split text with `sentence_stream`'s `SentenceBoundaryDetector`, which releases a sentence only
+  when the next one starts or a blank line follows. "Let me look that up." followed by a single
+  space or newline waits for the answer's first word. Since 0.2.1 the integration ends text before
+  a tool call with `\n\n`. Check it in a venv with `sentence-stream` installed: feed the chunks to
+  `SentenceBoundaryDetector().add_chunk()` and see when the ack comes out.
 - **Throwaway tests:** a `HERMES_HOME` inside `~/.hermes`, or an empty one, resolves to the
   **live** root, so `hermes profile create` lands in the real install. To test a flow, use
   `env -i PATH=… HOME=<tmpdir> hermes …` with the tmpdir outside `~/.hermes`.
