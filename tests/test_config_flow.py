@@ -13,6 +13,7 @@ from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.hermes_conversation.const import (
+    CONF_CONTROL_HOME,
     CONF_CONVERSATION_PREFIX,
     CONF_CONVERSATION_SCOPE,
     CONF_INSTRUCTIONS,
@@ -260,6 +261,7 @@ NEW_AGENT = {
     CONF_SPEAK_PROGRESS: False,
     CONF_STRIP_MARKDOWN: True,
     CONF_SEND_CONTEXT: False,
+    CONF_CONTROL_HOME: True,
     CONF_CONVERSATION_SCOPE: "satellite_daily",
     "advanced": {CONF_TIMEOUT: 30, CONF_CONVERSATION_PREFIX: " kids ", CONF_TOOL_DETAILS: False},
     "spoken_errors": {**DEFAULT_SPEECH, "speech_timeout": "Dat duurde te lang."},
@@ -279,6 +281,7 @@ async def test_add_agent_flow(hass: HomeAssistant, fake: FakeHermes) -> None:
     assert shown[CONF_NAME] == "hermes-agent"
     assert shown[CONF_INSTRUCTIONS] == DEFAULT_OPTIONS[CONF_INSTRUCTIONS]
     assert shown[CONF_CONVERSATION_SCOPE] == "conversation"
+    assert shown[CONF_CONTROL_HOME] is False
     assert _suggested(result["data_schema"], "advanced")[CONF_TIMEOUT] == DEFAULT_OPTIONS[CONF_TIMEOUT]
     assert _suggested(result["data_schema"], "spoken_errors") == DEFAULT_SPEECH
 
@@ -291,6 +294,7 @@ async def test_add_agent_flow(hass: HomeAssistant, fake: FakeHermes) -> None:
         CONF_SPEAK_PROGRESS: False,
         CONF_STRIP_MARKDOWN: True,
         CONF_SEND_CONTEXT: False,
+        CONF_CONTROL_HOME: True,
         CONF_CONVERSATION_SCOPE: "satellite_daily",
         CONF_TIMEOUT: 30,
         CONF_CONVERSATION_PREFIX: "kids",
@@ -317,6 +321,7 @@ async def test_change_agent_flow(hass: HomeAssistant, fake: FakeHermes) -> None:
         CONF_SPEAK_PROGRESS: True,
         CONF_STRIP_MARKDOWN: False,
         CONF_SEND_CONTEXT: True,
+        CONF_CONTROL_HOME: False,
         CONF_CONVERSATION_SCOPE: "conversation",
         "advanced": {CONF_TIMEOUT: 90, CONF_CONVERSATION_PREFIX: "homeassistant", CONF_TOOL_DETAILS: True},
         "spoken_errors": {},

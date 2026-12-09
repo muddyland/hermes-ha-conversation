@@ -9,6 +9,7 @@ from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import floor_registry as fr
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.hermes_conversation.const import DEFAULT_INSTRUCTIONS
@@ -273,4 +274,53 @@ async def test_satellite_scope_keeps_one_conversation_per_satellite(
         first_day,
         f"kitchen-{typed.conversation_id}",
         next_day or first_day,
+    ]
+
+
+async def test_control_home_adds_what_a_tool_needs_to_act_where_the_user_is(
+    hass: HomeAssistant,
+    fake: FakeHermes,
+    config_entry: MockConfigEntry,
+    satellite_entry: MockConfigEntry,
+    satellite_device: dr.DeviceEntry,
+    kitchen: ar.AreaEntry,
+) -> None:
+    """Hermes's own tools get no device context from Home Assistant, so the line carries it instead.
+
+    The floor and the device id are added, and the model is told to use the area when no room is named.
+    """
+    floor = fr.async_get(hass).async_create("Ground floor")
+    ar.async_get(hass).async_update(kitchen.id, floor_id=floor.floor_id)
+    update_agent(hass, config_entry, control_home=True)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    _register_satellite(hass, satellite_entry, satellite_device, area_id=kitchen.id)
+    await _converse(hass, satellite_id=SATELLITE, device_id=satellite_device.id, language="en")
+    assert fake.requests[0]["instructions"] == (
+        f"{DEFAULT_INSTRUCTIONS}\n\n"
+        f'Request context: Home Assistant satellite {SATELLITE} ("Kitchen HA Voice"), area Kitchen, '
+        f"floor Ground floor, device Kitchen Voice PE (device id {satellite_device.id}), language en. "
+        "The user is in area Kitchen: when they ask to control or check something in the home without naming "
+        "a room, use area Kitchen."
+    )
+
+
+async def test_control_home_without_a_known_area_gives_no_room_advice(
+    hass: HomeAssistant, fake: FakeHermes, config_entry: MockConfigEntry
+) -> None:
+    """No area, no sentence about it; a typed request still gets only what is known; context off wins."""
+    alice = await hass.auth.async_create_user("Alice")
+    update_agent(hass, config_entry, control_home=True)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await _converse(hass, satellite_id="assist_satellite.gone", language="en")
+    await conversation.async_converse(hass, "hi", None, Context(user_id=alice.id), agent_id=ENTITY_ID, language="en")
+    await _converse(hass, language="en")
+
+    update_agent(hass, config_entry, send_context=False)
+    await hass.async_block_till_done()
+    await _converse(hass, satellite_id="assist_satellite.gone", language="en")
+    assert [request["instructions"].removeprefix(DEFAULT_INSTRUCTIONS) for request in fake.requests] == [
+        "\n\nRequest context: Home Assistant satellite assist_satellite.gone, language en.",
+        "\n\nRequest context: user Alice, language en.",
+        "",
+        "",
     ]

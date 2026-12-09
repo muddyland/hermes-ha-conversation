@@ -72,6 +72,7 @@
             "speak_progress": "Speak progress messages",
             "strip_markdown": "Remove markdown from replies",
             "send_context": "Send request context",
+            "control_home": "Hermes can control the home",
             "conversation_scope": "Conversation memory"
           },
           "data_description": {
@@ -80,6 +81,7 @@
             "speak_progress": "Speak the short lines Hermes writes before using tools (for example 'One sec, I need to check a few things.') instead of staying silent until the final answer.",
             "strip_markdown": "Take asterisks, backticks, heading and list markers and link addresses out of replies before they are spoken.",
             "send_context": "Tell Hermes which satellite, device and area a voice request came from, the signed-in user if there is one, and the language, so a job Hermes runs in the background can answer on the same satellite later. Requests with none of these send nothing extra.",
+            "control_home": "Turn on when the Hermes profile has tools of its own that control Home Assistant, such as a Home Assistant MCP server. Assist then stops saying that this assistant cannot control your home, questions about states and requests to find and play media go to Hermes even when commands are handled locally first, and the request context also tells Hermes the floor and device and to act on the room the request came from. Home Assistant cannot check that the profile really has such tools.",
             "conversation_scope": "How long Hermes keeps the thread of a conversation. Requests that do not come from a satellite always end with the Home Assistant conversation."
           },
           "sections": {

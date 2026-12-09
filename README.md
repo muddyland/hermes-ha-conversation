@@ -7,7 +7,8 @@ runs the turn with the profile's own model, tools, skills and memory, and stream
 Assistant to speak.
 
 Hermes runs its tools on its own side. The integration does not expose Home Assistant's LLM API to Hermes; if
-you want Hermes to control devices, give the profile a tool for that (for example a Home Assistant MCP server).
+you want Hermes to control devices, give the profile a tool for that (for example a Home Assistant MCP server)
+and tell the agent so (see [Controlling the home](#controlling-the-home)).
 
 ## How it works
 
@@ -124,6 +125,7 @@ prefixes if they should not share conversation history. Open an agent's **Reconf
 | Speak progress messages | On | Speak Hermes's commentary — the short text the model writes alongside tool calls, such as "One sec, I need to check a few things" — ahead of the final answer. Off: only the final answer is spoken. |
 | Remove markdown from replies | On | Take asterisks, backticks, heading and list markers and link addresses out of the reply before it is spoken. Models sometimes write them despite the instructions, and a speaker reads them out as symbols. |
 | Send request context | On | Add a line to the instructions saying which satellite, area and device a voice request came from, the signed-in user if there is one, and the language (see [Which satellite asked](#which-satellite-asked)). Off: nothing is added. |
+| Hermes can control the home | Off | Turn on when the profile has tools of its own that control Home Assistant, such as a Home Assistant MCP server (see [Controlling the home](#controlling-the-home)). |
 | Conversation memory | Until the conversation ends | How long Hermes keeps the thread (see [Conversation memory](#conversation-memory)). |
 
 Under **Advanced**:
@@ -181,6 +183,39 @@ the Assist dialog or sent from the app have no satellite; they name the signed-i
 (`Request context: user Alice, language en.`), and get no line when there is no user either. See
 [docs/architecture.md](docs/architecture.md#request-context) for where each part comes from.
 
+### Controlling the home
+
+Hermes runs its own tools, so whether it can switch a light depends on the profile: give it a tool for Home
+Assistant, for example Home Assistant's MCP server integration, which offers the Assist tools for the entities
+you exposed. The integration cannot run Home Assistant's tools for Hermes; the Hermes API has no way to hand
+a tool call back to the caller.
+
+Home Assistant does not know what tools the profile has, so by default Assist shows "This assistant cannot
+control your home" for the agent. When the profile does have such tools, turn on **Hermes can control the
+home** for the agent. That does three things:
+
+- The notice goes away: the agent declares that it controls the home.
+- With **Prefer handling commands locally** on, Home Assistant stops answering two kinds of sentences itself
+  and sends them to Hermes: questions about states ("is the garage door open?") and requests to find and play
+  media. Other device commands and timers are still handled locally first.
+- The request context says more, because a tool Hermes calls over MCP gets no context from Home Assistant
+  (its MCP server runs every call without a device). The line also names the floor and the device id, and
+  tells the model to act on the room the request came from:
+
+  ```text
+  Request context: Home Assistant satellite assist_satellite.kitchen_voice_pe_assist_satellite ("Kitchen HA Voice"), area Kitchen, floor Ground floor, device Kitchen Voice PE (device id 0a1b2c…), language en. The user is in area Kitchen: when they ask to control or check something in the home without naming a room, use area Kitchen.
+  ```
+
+  So "turn on the lights" said in the kitchen reaches the tool with the kitchen as its area. This needs **Send
+  request context** on.
+
+One thing this cannot do: start a timer on the satellite that asked. Home Assistant ties a timer to the device
+of the request, which a call over MCP does not have. Leave timers to local handling.
+
+The switch is your word that the profile has the tools; Home Assistant cannot check it. Turning it on also
+means anyone in earshot can ask Hermes to act on the home, within what the profile's tool allows (see
+[Security](#security)).
+
 ### Serving over TLS
 
 The Hermes API server has no TLS of its own. To use an `https://` URL, keep the API server on
@@ -227,6 +262,9 @@ then uses `https://hermes.example.lan/v1` with Verify SSL certificate on.
   commands, read files, send messages, spend API credits — a guest or a TV in the room can ask it to do. Use a
   dedicated voice profile with a restricted toolset (`hermes tools` for that profile, or
   `platform_toolsets.api_server` in its `config.yaml`), and keep approvals on for anything destructive.
+- **A profile that controls the home is controlled by voice.** Prefer Home Assistant's own MCP server for a
+  voice profile: it only reaches the entities you exposed to Assist and can be set read-only. An MCP server
+  running with an administrator token can do anything an administrator can.
 - **Memory is per profile.** A dedicated voice profile also keeps what is said in the living room out of the
   memory your other conversations use.
 - **The key travels in plain text over `http://`.** On a LAN, anyone who can sniff traffic between Home
@@ -255,6 +293,8 @@ then uses `https://hermes.example.lan/v1` with Verify SSL certificate on.
 | The "One sec" line is spoken only together with the answer | A reverse proxy is buffering the stream (`proxy_buffering off`), or the installed integration is an older copy that did not pass tool calls to Home Assistant. |
 | Replies read out symbols or URLs | Keep **Remove markdown from replies** on; it removes markup and link addresses. A bare URL in a sentence is still read, so also ask for none in the agent's instructions. |
 | Hermes forgets the earlier part of a conversation | Home Assistant starts a new conversation id after about five minutes without a turn, which starts a new Hermes conversation. Set the agent's [Conversation memory](#conversation-memory) to keep a thread per satellite. |
+| Assist says "This assistant cannot control your home" | Expected unless the profile has a tool for Home Assistant. If it has, turn on **Hermes can control the home** for the agent ([Controlling the home](#controlling-the-home)). |
+| "Turn on the lights" acts on the wrong room, or asks which room | Turn on **Hermes can control the home** and keep **Send request context** on, so Hermes is told the room. The satellite (or its device) needs an area in Home Assistant. |
 | The settings are gone from the Configure dialog | Since 0.3 they belong to the agent: open the agent's **Reconfigure** dialog on the integration's page. |
 
 For debug logs, add to `configuration.yaml`:

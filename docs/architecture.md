@@ -94,6 +94,31 @@ There is no line when no satellite, area, device name or user is known. A typed 
 few dozen tokens. The **Send request context** option
 (on by default) turns it off, for example for a profile that should not learn room names.
 
+### When Hermes controls the home
+
+An agent with **Hermes can control the home** on declares `ConversationEntityFeature.CONTROL`. Home Assistant
+uses that flag in two places (2026.12): the frontend drops its "cannot control your home" notice, and with
+local handling preferred the pipeline no longer answers two intents itself:
+`_async_local_fallback_intent_filter` in `assist_pipeline/default_pipeline.py` drops `HassGetState` and
+`HassMediaSearchAndPlay` from the local matches, so those sentences reach Hermes. Everything else that
+matches a local intent is still handled locally.
+
+The tools themselves are the profile's. Home Assistant cannot run its own tools for Hermes: `/v1/responses`
+does not return tool calls to the caller (a `tools` field in the request is only part of the retry
+fingerprint), and Home Assistant's MCP server builds every call with `device_id=None`
+(`create_mcp_server` in `mcp_server/http.py`). A tool call from Hermes therefore never carries the device of
+the request. The request context line makes up for what it can. With the option on it also holds:
+
+| Part | Source | Left out when |
+|---|---|---|
+| `floor <name>` after the area | the area's floor, from the floor registry | the area has no floor |
+| `(device id <id>)` after the device name | the device registry id | no named device |
+| `The user is in area <name>: when they ask to control or check something in the home without naming a room, use area <name>.` | the area | no area found |
+
+The Assist tools take an area (and a floor) by name, so the model can pass on what the line says. What stays
+out of reach is anything Home Assistant derives from the device itself, in practice timers: `HassStartTimer`
+needs the device of the request. The option does nothing to the line when **Send request context** is off.
+
 The area follows the order Home Assistant's own pipeline uses to decide whether targets are "in the satellite's
 area" (`_get_all_targets_in_satellite_area` in `assist_pipeline/default_pipeline.py`): the satellite entity
 first, then the device.

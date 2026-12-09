@@ -20,6 +20,12 @@ integration's Configure dialog to the agent (see below).
 - **Clearer spoken errors.** A turn that runs past the timeout says so ("that took too long"), and Hermes at
   its limit of concurrent runs (HTTP 429) says it is busy, instead of "couldn't reach Hermes" and "ran into a
   problem". Every spoken error can be replaced per agent, for example with a sentence in another language.
+- **Hermes can control the home** option, for a profile with tools of its own for Home Assistant (an MCP
+  server, for example). The agent then declares that it controls the home, so Assist no longer says it
+  cannot, and questions about states and requests to find and play media go to Hermes even when commands are
+  handled locally first. The request context also names the floor and the device id and tells the model to
+  act on the room the request came from, because a tool called over MCP gets no device context from Home
+  Assistant. Off by default.
 - The request context names the signed-in user for requests typed in the Assist dialog or sent from the app
   (`user Alice`). Satellite requests carry no user and are unchanged.
 - **Reconfigure**: the URL, the API key and certificate checking can be changed without removing the entry.

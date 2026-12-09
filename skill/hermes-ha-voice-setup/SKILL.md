@@ -21,8 +21,9 @@ key, checks), then HA (install, config entry, voice pipeline). Not for Hermes's 
 
 - The user wants to talk to Hermes through HA Assist, voice satellites, or the HA app.
 - The user is setting up or fixing the `hermes_conversation` integration ("couldn't reach Hermes").
-- Don't use for: Hermes controlling HA devices (`hermes plugins install homeassistant`), or
-  changing the integration's code.
+- Don't use for: giving Hermes tools to control HA devices (`hermes plugins install
+  homeassistant`, or an MCP server), or changing the integration's code. If the voice profile
+  already has such tools, step 5 says which integration switch to turn on.
 
 ## Ground rules
 
@@ -182,6 +183,15 @@ the Terminal & SSH add-on.
    `strip_markdown`, `send_context`, `conversation_scope`, and under Advanced `timeout` (default
    120 s), `conversation_prefix` and `tool_details`. **Add conversation agent** adds another agent
    on the same profile with its own settings, for example different instructions per room.
+   **If the voice profile has tools that control HA** (check `hermes -p voice tools list
+   --platform api_server` for a Home Assistant toolset or MCP server), turn on the agent's
+   `control_home` switch ("Hermes can control the home"). Assist then stops saying the assistant
+   cannot control the home, and the request context tells Hermes the room, floor and device, with
+   the instruction to act on that room when none is named. Also replace the "Home Assistant
+   handles lights…" line in the profile's SOUL.md with one that fits, for example: "You can
+   control the home with your Home Assistant tools. Use the area in the request context when the
+   user names no room. Timers are handled by Home Assistant, not by you." Leave the switch off for
+   a profile without such tools.
 4. **Pipeline.** Settings → Voice assistants → choose an assistant → Conversation agent = the
    Hermes entity. Turn on **Prefer handling commands locally**, so lights and timers use HA's
    built-in intents and only the rest goes to Hermes.
@@ -206,6 +216,11 @@ Done when an Assist question that is not a device command gets a spoken answer f
   to HA's IP, keep toolsets small, or put a TLS reverse proxy in front.
 - **Memory is profile-wide:** every voice user and every HA conversation shares one memory.
   Anyone in the room can ask what it knows.
+- **`control_home` on, but no HA tool in the profile:** Assist stops warning, state questions
+  and media requests skip local handling and go to Hermes, and Hermes cannot answer them. The
+  switch only declares the capability; the tools must exist in the profile.
+- **Timers through Hermes do not work:** a tool call over MCP has no device, and HA ties a timer
+  to the device of the request. Keep "Prefer handling commands locally" on so HA starts timers.
 - **HA conversation ids reset after 5 min idle.** The next utterance gets a fresh Hermes
   `conversation` (no context), and only memory/session_search carry over. The agent's
   `conversation_scope` can instead keep one conversation per satellite, per day or without end.

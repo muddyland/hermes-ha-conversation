@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import floor_registry as fr
 from homeassistant.helpers import intent, llm
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
@@ -30,6 +31,7 @@ from .api import (
     ToolOutput,
 )
 from .const import (
+    CONF_CONTROL_HOME,
     CONF_CONVERSATION_PREFIX,
     CONF_CONVERSATION_SCOPE,
     CONF_INSTRUCTIONS,
@@ -85,13 +87,22 @@ async def _user_name(hass: HomeAssistant, user_input: conversation.ConversationI
 
 
 def _request_context(
-    hass: HomeAssistant, user_input: conversation.ConversationInput, user_name: str | None = None
+    hass: HomeAssistant,
+    user_input: conversation.ConversationInput,
+    user_name: str | None = None,
+    *,
+    control_home: bool = False,
 ) -> str | None:
     """Describe where a request came from, or None when nothing about it is known.
 
     Assist satellites pass their entity id as ``satellite_id`` and their device as ``device_id``. Hermes gets
     both with names, so a background job can answer later on the same satellite (``assist_satellite.announce``).
     Parts Home Assistant knows nothing about are left out.
+
+    With ``control_home`` the profile controls the home with tools of its own. Those run outside this request
+    (Home Assistant's MCP server gives every call an empty device context), so the context a tool run by Home
+    Assistant would get is spelled out instead: the floor and the device id as well, and a sentence telling the
+    model to act on the area the request came from when the user names no room.
     """
     satellite_id = user_input.satellite_id
     entity = er.async_get(hass).async_get(satellite_id) if satellite_id else None
@@ -110,14 +121,23 @@ def _request_context(
         parts.append(f"Home Assistant satellite {satellite_id}" + (f' ("{name}")' if name else ""))
     if area:
         parts.append(f"area {area.name}")
+        floor = fr.async_get(hass).async_get_floor(area.floor_id) if control_home and area.floor_id else None
+        if floor:
+            parts.append(f"floor {floor.name}")
     if device and (device_name := device.name_by_user or device.name):
-        parts.append(f"device {device_name}")
+        parts.append(f"device {device_name}" + (f" (device id {device.id})" if control_home else ""))
     if user_name:
         parts.append(f"user {user_name}")
     if not parts:
         return None
     parts.append(f"language {user_input.language}")
-    return f"Request context: {', '.join(parts)}."
+    line = f"Request context: {', '.join(parts)}."
+    if control_home and area:
+        line += (
+            f" The user is in area {area.name}: when they ask to control or check something in the home"
+            f" without naming a room, use area {area.name}."
+        )
+    return line
 
 
 def _conversation_name(
@@ -274,6 +294,11 @@ class HermesConversationEntity(conversation.ConversationEntity, conversation.Abs
         self.entry = entry
         self.subentry = subentry
         self._attr_unique_id = subentry.subentry_id
+        if subentry.data.get(CONF_CONTROL_HOME):
+            # The profile's own tools control the home. Declaring it drops Assist's "cannot control your
+            # home" notice, and with local handling preferred Home Assistant then leaves state questions
+            # and media search to this agent instead of answering them itself.
+            self._attr_supported_features = conversation.ConversationEntityFeature.CONTROL
         self._attr_device_info = dr.DeviceInfo(
             identifiers={(DOMAIN, subentry.subentry_id)},
             name=subentry.title,
@@ -319,7 +344,12 @@ class HermesConversationEntity(conversation.ConversationEntity, conversation.Abs
         options = self.options
         context = None
         if options[CONF_SEND_CONTEXT]:
-            context = _request_context(self.hass, user_input, await _user_name(self.hass, user_input))
+            context = _request_context(
+                self.hass,
+                user_input,
+                await _user_name(self.hass, user_input),
+                control_home=options[CONF_CONTROL_HOME],
+            )
         instructions = "\n\n".join(filter(None, [options[CONF_INSTRUCTIONS], user_input.extra_system_prompt, context]))
         events = self.entry.runtime_data.async_stream_response(
             model=self.entry.data.get(CONF_MODEL, DEFAULT_MODEL),

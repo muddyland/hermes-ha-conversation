@@ -44,6 +44,7 @@ from .api import (
     url_has_credentials,
 )
 from .const import (
+    CONF_CONTROL_HOME,
     CONF_CONVERSATION_PREFIX,
     CONF_CONVERSATION_SCOPE,
     CONF_INSTRUCTIONS,
@@ -277,6 +278,7 @@ def _agent_schema() -> probatio.Schema:
             probatio.Required(CONF_SPEAK_PROGRESS): BooleanSelector(),
             probatio.Required(CONF_STRIP_MARKDOWN): BooleanSelector(),
             probatio.Required(CONF_SEND_CONTEXT): BooleanSelector(),
+            probatio.Required(CONF_CONTROL_HOME): BooleanSelector(),
             probatio.Required(CONF_CONVERSATION_SCOPE): SelectSelector(
                 SelectSelectorConfig(
                     options=list(CONVERSATION_SCOPES),

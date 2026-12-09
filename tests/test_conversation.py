@@ -225,6 +225,20 @@ async def test_entity_properties(hass: HomeAssistant, setup_entry: MockConfigEnt
     assert agent.supports_streaming is True
 
 
+async def test_control_home_declares_the_control_feature(
+    hass: HomeAssistant, fake: FakeHermes, config_entry: MockConfigEntry
+) -> None:
+    """Off by default, so Assist says the agent cannot control the home; on, the agent declares that it can."""
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.states.get(ENTITY_ID).attributes["supported_features"] == 0
+
+    update_agent(hass, config_entry, control_home=True)
+    await hass.async_block_till_done()
+    features = hass.states.get(ENTITY_ID).attributes["supported_features"]
+    assert features == conversation.ConversationEntityFeature.CONTROL
+
+
 async def test_reply_and_request(hass: HomeAssistant, fake: FakeHermes, setup_entry: MockConfigEntry) -> None:
     """The streamed text becomes the speech; the request names the conversation and passes instructions."""
     fake.stream = [b": keepalive\n\n", *simple_stream("It's ", "sunny.")]

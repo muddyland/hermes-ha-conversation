@@ -17,6 +17,8 @@ CONF_SPEAK_PROGRESS: Final = "speak_progress"
 CONF_SEND_CONTEXT: Final = "send_context"
 CONF_STRIP_MARKDOWN: Final = "strip_markdown"
 CONF_TOOL_DETAILS: Final = "tool_details"
+# The Hermes profile has tools of its own that control the home (a Home Assistant MCP server, for example).
+CONF_CONTROL_HOME: Final = "control_home"
 
 # What one Hermes conversation (its history) covers.
 SCOPE_CONVERSATION: Final = "conversation"  # one Home Assistant conversation, which ends after 5 idle minutes
@@ -44,6 +46,7 @@ DEFAULT_OPTIONS: Final[dict[str, Any]] = {
     CONF_SEND_CONTEXT: True,
     CONF_STRIP_MARKDOWN: True,
     CONF_TOOL_DETAILS: True,
+    CONF_CONTROL_HOME: False,
 }
 
 # Spoken when a turn fails. Each can be replaced per agent, for example with a sentence in another language.
