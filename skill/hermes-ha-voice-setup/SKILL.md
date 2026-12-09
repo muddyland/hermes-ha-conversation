@@ -168,8 +168,9 @@ the Terminal & SSH add-on.
 ### 5. Home Assistant side
 
 1. **Install the integration.** Copy `custom_components/hermes_conversation` into HA's
-   `/config/custom_components/`, or unzip the CI release zip there. HACS custom repositories only
-   work for a GitHub mirror, not GitLab. Then restart HA. Done when `/config/custom_components/hermes_conversation/manifest.json`
+   `/config/custom_components/`, or unzip the CI release zip there. The Marketplace (which replaced HACS in HA
+   2026.12) installs custom repositories from GitHub only, so it works for a GitHub mirror, not
+   GitLab. Then restart HA. Done when `/config/custom_components/hermes_conversation/manifest.json`
    exists.
 2. **Key handoff.** The user reads the key in their own terminal, not through Hermes:
    `sed -n 's/^API_SERVER_KEY=//p' "$(hermes -p voice config env-path)"`.

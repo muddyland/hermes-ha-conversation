@@ -36,7 +36,13 @@ integration's Configure dialog to the agent (see below).
     said travel unencrypted.
 - A non-streaming reply that is not valid JSON, or not a JSON object, is a spoken error instead of an
   unhandled exception. A single stream line is limited to 16 MiB.
-- `scripts/validate.py` also checks that the version in `pyproject.toml` matches the manifest.
+- The integration has an icon (`brand/icon.png`, a speech bubble with a wing), drawn by
+  `scripts/make_icon.py`.
+- Home Assistant 2026.12 replaced HACS with its built-in Marketplace. The README and the setup skill say so,
+  and `hacs.json` (which the Marketplace still reads under that name) drops `render_readme`, which it does
+  not read.
+- `scripts/validate.py` also checks that the version in `pyproject.toml` matches the manifest, that
+  `hacs.json` holds only keys the Marketplace reads, and that the icon is a square PNG.
 
 ## 0.2.1 (Unreleased)
 

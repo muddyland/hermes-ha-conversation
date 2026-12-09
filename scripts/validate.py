@@ -3,7 +3,8 @@
 
 Stdlib only, so CI can run it on a bare Python image. It checks what hassfest
 does not cover for a custom integration, or covers only with a full Home
-Assistant checkout: hacs.json, that translations/en.json matches strings.json
+Assistant checkout: hacs.json (read by the Marketplace), the brand icon, that
+translations/en.json matches strings.json
 key for key, and that the version in manifest.json agrees with CHANGELOG.md
 and, on a tag pipeline, with the tag.
 
@@ -38,7 +39,7 @@ IOT_CLASSES = {
 }
 INTEGRATION_TYPES = {"device", "entity", "hardware", "helper", "hub", "service", "system", "virtual"}
 # Home Assistant parses versions with AwesomeVersion; plain dotted numbers with
-# an optional pre-release suffix are what HACS and the update check handle well.
+# an optional pre-release suffix are what the Marketplace and the update check handle well.
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:[.-]?(?:a|b|rc|dev)\d+)?$")
 # Flow error and abort keys the config flow raises (see the spec in the README).
 REQUIRED_ERRORS = {"invalid_auth", "cannot_connect", "unknown"}
@@ -113,22 +114,49 @@ def check_manifest(problems: list[str]) -> dict | None:
     return manifest
 
 
-def check_hacs(problems: list[str]) -> None:
+# What Home Assistant's Marketplace (the successor of HACS, in core since 2026.12) reads from hacs.json:
+# REPOSITORY_MANIFEST_VALUES in homeassistant/components/marketplace/utils/validate.py. The file kept its name.
+MARKETPLACE_BOOLEANS = {"content_in_root", "hide_default_branch", "zip_release"}
+MARKETPLACE_STRINGS = {"filename", "hacs", "homeassistant", "name", "persistent_directory"}
+
+
+def check_marketplace(problems: list[str]) -> None:
     path = ROOT / "hacs.json"
-    hacs = load_json(path, problems)
-    if hacs is None:
+    manifest = load_json(path, problems)
+    if manifest is None:
         return
     where = rel(path)
-    if not isinstance(hacs.get("name"), str) or not hacs["name"]:
+    if not isinstance(manifest.get("name"), str) or not manifest["name"]:
         problems.append(f"{where}: 'name' must be a non-empty string")
-    ha_version = hacs.get("homeassistant")
+    ha_version = manifest.get("homeassistant")
     if ha_version is not None and not (isinstance(ha_version, str) and VERSION_RE.match(ha_version)):
         problems.append(f"{where}: 'homeassistant' must be a version string like 2026.12.0")
-    for key in ("render_readme", "zip_release", "content_in_root", "hide_default_branch"):
-        if key in hacs and not isinstance(hacs[key], bool):
+    for key in sorted(MARKETPLACE_BOOLEANS & set(manifest)):
+        if not isinstance(manifest[key], bool):
             problems.append(f"{where}: {key!r} must be true or false")
-    if hacs.get("zip_release") and not isinstance(hacs.get("filename"), str):
+    for key in sorted(MARKETPLACE_STRINGS & set(manifest)):
+        if not isinstance(manifest[key], str):
+            problems.append(f"{where}: {key!r} must be a string")
+    for key in sorted(set(manifest) - MARKETPLACE_BOOLEANS - MARKETPLACE_STRINGS):
+        problems.append(f"{where}: {key!r} is not read by the Marketplace; remove it")
+    if manifest.get("zip_release") and not isinstance(manifest.get("filename"), str):
         problems.append(f"{where}: 'zip_release' needs a 'filename'")
+
+
+def check_brand(problems: list[str]) -> None:
+    """The icon Home Assistant serves for the integration: brand/icon.png, a square PNG."""
+    path = INTEGRATION / "brand" / "icon.png"
+    try:
+        header = path.read_bytes()[:24]
+    except OSError as err:
+        problems.append(f"{rel(path)}: cannot read: {err}")
+        return
+    if header[:8] != b"\x89PNG\r\n\x1a\n" or header[12:16] != b"IHDR":
+        problems.append(f"{rel(path)}: not a PNG file")
+        return
+    width, height = int.from_bytes(header[16:20]), int.from_bytes(header[20:24])
+    if width != height or width < 128:
+        problems.append(f"{rel(path)}: must be square and at least 128 px, is {width}x{height}")
 
 
 def key_paths(node: object, prefix: str = "") -> set[str]:
@@ -249,7 +277,8 @@ def main(argv: list[str]) -> int:
         return 0
 
     manifest = check_manifest(problems)
-    check_hacs(problems)
+    check_marketplace(problems)
+    check_brand(problems)
     check_strings(problems)
     if manifest is not None:
         check_version(manifest, problems)
@@ -259,7 +288,7 @@ def main(argv: list[str]) -> int:
             print(f"FAIL {problem}")
         return 1
     version = manifest["version"] if manifest else ""
-    print(f"OK {DOMAIN} {version}: manifest, hacs.json, strings, changelog and pyproject version")
+    print(f"OK {DOMAIN} {version}: manifest, hacs.json, brand icon, strings, changelog and pyproject version")
     return 0
 
 

@@ -74,11 +74,13 @@ Each pipeline's `package` job produces `hermes_conversation-<version>-<commit>.z
 `hermes_conversation-<version>.zip` attached to the release on a tag). The zip contains the
 `hermes_conversation/` directory: unzip it inside `/config/custom_components/` and restart Home Assistant.
 
-### HACS
+### Marketplace
 
-HACS installs custom repositories from GitHub only. If this repository is mirrored to GitHub, add the mirror
-in HACS as a custom repository of type *Integration*. `hacs.json` is set up for that; it does nothing on
-GitLab.
+Since Home Assistant 2026.12 the Marketplace is part of Home Assistant and takes the place of HACS. It
+installs custom repositories from GitHub only, and adding one needs the Marketplace's GitHub connection. If
+this repository is mirrored to GitHub, add the mirror there as a custom repository of type *Integration*.
+The Marketplace reads the same `hacs.json` in the repository root that HACS did (the file kept its name);
+it does nothing on GitLab.
 
 ## Configuration
 
@@ -290,6 +292,10 @@ Home Assistant's own validator:
 ```bash
 docker run --rm -v "$PWD":/github/workspace ghcr.io/home-assistant/hassfest:2026.12.0
 ```
+
+The icon in `custom_components/hermes_conversation/brand/` is drawn by `python scripts/make_icon.py` (needs
+Pillow, which comes with Home Assistant). Home Assistant serves a custom integration's brand images from that
+directory.
 
 CI (`.gitlab-ci.yml`) runs lint, tests with coverage, `scripts/validate.py`, hassfest, and packages the zip.
 On a tag `v<version>` matching `manifest.json`, it also creates a GitLab release with the zip attached; the
