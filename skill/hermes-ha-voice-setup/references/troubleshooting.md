@@ -3,20 +3,28 @@
 Work from the Hermes side first, then the network path, then HA. Never print the API key while
 debugging. `scripts/check_voice_api.sh` reports HTTP codes without showing it.
 
-## "Sorry, I couldn't reach Hermes"
+## What Assist says when a turn fails
 
-The integration says this for any connection, auth, or response failure. Its log has the details
-(HA: Settings → System → Logs, filter `hermes_conversation`). Match the cause:
+The integration speaks one of five sentences (each can be reworded per agent, under **Spoken error
+messages**). Its log has the details (HA: Settings → System → Logs, filter `hermes_conversation`).
+Match the sentence, then the cause:
 
-| What HA logged / what you see | Cause | Check / fix |
-|---|---|---|
-| connection refused, `Cannot connect` | nothing listening at that host:port | `hermes -p voice gateway status` prints the served `api_server` URL. Is the gateway up (`hermes gateway status`)? Is the API server enabled on the profile that owns the listener? |
-| timeout | wrong IP, firewall drop, or a turn longer than the integration's `timeout` option (default 120 s) | `curl -s -m 5 http://<host>:<port>/v1/health` from HA's network. Raise the timeout, or shrink the toolset / `agent.max_turns` |
-| 401 / `invalid_auth` / reauth prompt | key mismatch | Under the multiplexer, `/p/voice/...` accepts **only** voice's own `API_SERVER_KEY`. The default profile's key gets 401 there. Re-copy from the voice profile's `.env` |
-| 404 `profile_unknown` | profile not served under that prefix: typo, parked, deleted, or set to standalone | `hermes gateway status` lists served profiles. `hermes -p voice gateway start` unparks a parked profile |
-| 429 `Too many concurrent runs` | `gateway.api_server.max_concurrent_runs` (default 10) reached on that listener | Shared with every other API client of the listener. Raise it on the listener's profile or find the stuck client |
-| 5xx / `response.failed` | the agent failed: provider down, no model or credentials, budget | `hermes -p voice logs errors` (or `hermes logs gateway`). Test the profile alone: `hermes -p voice chat -q "say hi"` |
-| HA entry title "Hermes" instead of `voice` | `/models` returned nothing usable | `check_voice_api.sh` prints the model id |
+| Assist says | What HA logged | Cause | Check / fix |
+|---|---|---|---|
+| "Sorry, I couldn't reach Hermes." | connection refused, `Cannot connect` | nothing listening at that host:port | `hermes -p voice gateway status` prints the served `api_server` URL. Is the gateway up (`hermes gateway status`)? Is the API server enabled on the profile that owns the listener? |
+| same | `Timed out connecting` | wrong IP or a firewall drop | `curl -s -m 5 http://<host>:<port>/v1/health` from HA's network |
+| same | `sent nothing for 60s, not even a keepalive` | the connection died mid-turn, or a proxy is buffering or cutting the stream | Hermes writes a keepalive every 10 s. Check the proxy (`proxy_buffering off`, read timeout) and whether the gateway restarted |
+| same | `HTTP 5xx` | the gateway or a proxy in front of it failed | `hermes logs gateway`, the proxy's error log |
+| "Sorry, that took too long, so I stopped." | `did not finish the turn within <n>s` | a turn longer than the agent's `timeout` (default 120 s). Hermes is interrupted when HA hangs up | Raise the timeout, or shrink the toolset / `agent.max_turns` |
+| "Sorry, Hermes is busy right now. Try again in a moment." | `HTTP 429`, `Too many concurrent runs` | `gateway.api_server.max_concurrent_runs` (default 10) reached on that listener | Shared with every other API client of the listener. Raise it on the listener's profile or find the stuck client |
+| "Sorry, Hermes rejected my API key. Please re-authenticate the integration." | 401 / 403, and HA shows a reauth prompt | key mismatch | Under the multiplexer, `/p/voice/...` accepts **only** voice's own `API_SERVER_KEY`. The default profile's key gets 401 there. Re-copy from the voice profile's `.env` |
+| "Sorry, Hermes ran into a problem answering that." | 404 `profile_unknown` | profile not served under that prefix: typo, parked, deleted, or set to standalone | `hermes gateway status` lists served profiles. `hermes -p voice gateway start` unparks a parked profile |
+| same | `response.failed` | the agent failed: provider down, no model or credentials, budget | `hermes -p voice logs errors` (or `hermes logs gateway`). Test the profile alone: `hermes -p voice chat -q "say hi"` |
+| same | `redirect (HTTP 3xx)` | the URL redirects (http to https, a missing path). The integration does not follow redirects | Enter the final URL in the integration (**Reconfigure**) |
+
+When adding the integration, the same causes show as form errors: `cannot_connect`, `invalid_auth`,
+`unknown`. An entry titled "Hermes" instead of `voice` means `/models` returned nothing usable;
+`check_voice_api.sh` prints the model id.
 
 ## Network path
 
@@ -37,13 +45,17 @@ The integration says this for any connection, auth, or response failure. Its log
   only reaches HA when `display.interim_assistant_messages` resolves true for the `api_server`
   platform. Check both `hermes -p voice config get display.interim_assistant_messages` and
   `display.platforms.api_server.interim_assistant_messages`; the per-platform value wins. Also
-  check that the integration's `speak_progress` option is on and that SOUL.md still has the "Before
+  check that the agent's `speak_progress` option is on and that SOUL.md still has the "Before
   you use a tool" rule.
 - **Forgets after a pause**: HA starts a new conversation id after 5 minutes idle
   (`CONVERSATION_TIMEOUT` in `homeassistant/helpers/chat_session.py`), so Hermes gets a new
-  `conversation` name and a fresh context. Only memory and `session_search` carry across.
-- **Says markdown or reads URLs aloud**: SOUL.md was not replaced, or the integration's
-  `instructions` option was cleared. Both layer on the core prompt.
+  `conversation` name and a fresh context. Only memory and `session_search` carry across. To keep
+  the thread longer, set the agent's **Conversation memory** to one conversation per satellite per
+  day (or never reset).
+- **Says markdown or reads URLs aloud**: SOUL.md was not replaced, or the agent's `instructions`
+  were cleared. Both layer on the core prompt. The agent's **Remove markdown from replies** option
+  (on by default) takes out the symbols and link addresses either way; a bare URL in a sentence is
+  still read.
 - **Device commands go to Hermes**: "Prefer handling commands locally" is off in the voice
   assistant pipeline.
 - **Answers about private things**: memory is profile-wide. Every voice user shares it. Trim

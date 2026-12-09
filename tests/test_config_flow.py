@@ -1,4 +1,4 @@
-"""Tests for the Hermes Conversation config, options and reauth flows."""
+"""Tests for the Hermes Conversation config, reconfigure, reauth and agent (subentry) flows."""
 
 from __future__ import annotations
 
@@ -7,25 +7,27 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant import config_entries
-from homeassistant.const import CONF_API_KEY, CONF_MODEL, CONF_URL, CONF_VERIFY_SSL
+from homeassistant.const import CONF_API_KEY, CONF_MODEL, CONF_NAME, CONF_URL, CONF_VERIFY_SSL
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.hermes_conversation.const import (
     CONF_CONVERSATION_PREFIX,
+    CONF_CONVERSATION_SCOPE,
     CONF_INSTRUCTIONS,
     CONF_SEND_CONTEXT,
     CONF_SPEAK_PROGRESS,
+    CONF_STRIP_MARKDOWN,
     CONF_TIMEOUT,
-    DEFAULT_CONVERSATION_PREFIX,
-    DEFAULT_INSTRUCTIONS,
-    DEFAULT_SEND_CONTEXT,
-    DEFAULT_SPEAK_PROGRESS,
-    DEFAULT_TIMEOUT,
+    CONF_TOOL_DETAILS,
+    DEFAULT_OPTIONS,
+    DEFAULT_SPEECH,
     DOMAIN,
+    SUBENTRY_CONVERSATION,
 )
 
+from .conftest import AGENT_ID, agent_subentry
 from .fake_hermes import API_KEY, FakeHermes
 
 
@@ -44,8 +46,8 @@ async def _start(hass: HomeAssistant) -> dict:
     return result
 
 
-async def test_user_flow_creates_entry(hass: HomeAssistant, fake: FakeHermes) -> None:
-    """A valid URL and key create an entry titled with the profile's model id."""
+async def test_user_flow_creates_entry_with_one_agent(hass: HomeAssistant, fake: FakeHermes) -> None:
+    """A valid URL and key create an entry titled with the profile's model id, with a default agent."""
     fake.models = ["kitchen"]
     result = await _start(hass)
     result = await hass.config_entries.flow.async_configure(
@@ -54,14 +56,12 @@ async def test_user_flow_creates_entry(hass: HomeAssistant, fake: FakeHermes) ->
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["title"] == "kitchen"
     assert result["data"] == {CONF_URL: fake.url, CONF_API_KEY: API_KEY, CONF_VERIFY_SSL: True, CONF_MODEL: "kitchen"}
-    assert result["options"] == {
-        CONF_INSTRUCTIONS: DEFAULT_INSTRUCTIONS,
-        CONF_TIMEOUT: DEFAULT_TIMEOUT,
-        CONF_CONVERSATION_PREFIX: DEFAULT_CONVERSATION_PREFIX,
-        CONF_SPEAK_PROGRESS: DEFAULT_SPEAK_PROGRESS,
-        CONF_SEND_CONTEXT: DEFAULT_SEND_CONTEXT,
-    }
-    assert result["result"].unique_id == fake.url
+    assert result["options"] == {}
+    entry = result["result"]
+    assert entry.unique_id == fake.url
+    assert entry.version == 2
+    (agent,) = entry.subentries.values()
+    assert (agent.subentry_type, agent.title, dict(agent.data)) == (SUBENTRY_CONVERSATION, "kitchen", DEFAULT_OPTIONS)
 
 
 async def test_user_flow_title_falls_back_to_hermes(hass: HomeAssistant, fake: FakeHermes) -> None:
@@ -85,6 +85,7 @@ async def test_user_flow_title_falls_back_to_hermes(hass: HomeAssistant, fake: F
         ({"url": "http://127.0.0.1:9/v1"}, "cannot_connect"),
         ({"models_status": 404}, "unknown"),
         ({"url": "not a url"}, "invalid_url"),
+        ({"url": "https://user:secret@hermes.lan/v1"}, "url_credentials"),
     ],
 )
 async def test_user_flow_errors_then_recovers(hass: HomeAssistant, fake: FakeHermes, setup: dict, error: str) -> None:
@@ -105,6 +106,19 @@ async def test_user_flow_errors_then_recovers(hass: HomeAssistant, fake: FakeHer
     assert result["type"] is FlowResultType.CREATE_ENTRY
 
 
+async def test_user_flow_redirecting_server_is_an_error(hass: HomeAssistant, fake: FakeHermes, aiohttp_server) -> None:
+    """A URL that redirects is refused, and the key is not sent on to the redirect target."""
+    other = FakeHermes()
+    other_server = await aiohttp_server(other.app())
+    fake.redirect_to = str(other_server.make_url("/v1/models"))
+    result = await _start(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_URL: fake.url, CONF_API_KEY: API_KEY, CONF_VERIFY_SSL: True}
+    )
+    assert result["errors"] == {"base": "unknown"}
+    assert other.headers == []
+
+
 async def test_user_flow_unexpected_exception(hass: HomeAssistant, fake: FakeHermes) -> None:
     """Any unexpected exception maps to "unknown"."""
     result = await _start(hass)
@@ -120,7 +134,7 @@ async def test_user_flow_unexpected_exception(hass: HomeAssistant, fake: FakeHer
 
 async def test_user_flow_already_configured(hass: HomeAssistant, fake: FakeHermes) -> None:
     """The same (normalized) URL can only be added once."""
-    MockConfigEntry(domain=DOMAIN, unique_id=fake.url, data={CONF_URL: fake.url}).add_to_hass(hass)
+    MockConfigEntry(domain=DOMAIN, unique_id=fake.url, version=2, data={CONF_URL: fake.url}).add_to_hass(hass)
     result = await _start(hass)
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {CONF_URL: fake.url + "/", CONF_API_KEY: API_KEY, CONF_VERIFY_SSL: True}
@@ -129,37 +143,36 @@ async def test_user_flow_already_configured(hass: HomeAssistant, fake: FakeHerme
     assert result["reason"] == "already_configured"
 
 
+async def test_plain_http_to_another_machine_asks_for_confirmation(hass: HomeAssistant, fake: FakeHermes) -> None:
+    """http:// to a host that is not this machine: the user is told the key travels unencrypted first.
+
+    The fake server only listens on 127.0.0.1, so the connection check is patched for the LAN address.
+    """
+    result = await _start(hass)
+    with patch(
+        "custom_components.hermes_conversation.config_flow.HermesClient.async_get_models", return_value=["voice"]
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_URL: "http://192.168.1.10:8642/v1", CONF_API_KEY: API_KEY, CONF_VERIFY_SSL: True}
+        )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "insecure"
+    assert result["description_placeholders"] == {"url": "http://192.168.1.10:8642/v1"}
+
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_URL] == "http://192.168.1.10:8642/v1"
+
+
 def _entry(fake: FakeHermes, **data) -> MockConfigEntry:
     return MockConfigEntry(
         domain=DOMAIN,
         title="hermes-agent",
         unique_id=fake.url,
+        version=2,
         data={CONF_URL: fake.url, CONF_API_KEY: "old-key", CONF_VERIFY_SSL: True, CONF_MODEL: "hermes-agent", **data},
+        subentries_data=[agent_subentry()],
     )
-
-
-async def test_options_flow(hass: HomeAssistant, fake: FakeHermes) -> None:
-    """The options form shows the defaults and stores the new values."""
-    entry = _entry(fake)
-    entry.add_to_hass(hass)
-    result = await hass.config_entries.options.async_init(entry.entry_id)
-    assert result["type"] is FlowResultType.FORM
-    assert result["step_id"] == "init"
-    schema_defaults = {str(key): key.default() for key in result["data_schema"].schema if hasattr(key, "default")}
-    assert schema_defaults[CONF_SPEAK_PROGRESS] is True
-    assert schema_defaults[CONF_SEND_CONTEXT] is True
-    assert schema_defaults[CONF_TIMEOUT] == DEFAULT_TIMEOUT
-
-    new_options = {
-        CONF_INSTRUCTIONS: "Talk like a pirate.",
-        CONF_TIMEOUT: 30,
-        CONF_CONVERSATION_PREFIX: "kitchen-speaker",
-        CONF_SPEAK_PROGRESS: False,
-        CONF_SEND_CONTEXT: False,
-    }
-    result = await hass.config_entries.options.async_configure(result["flow_id"], new_options)
-    assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert entry.options == new_options
 
 
 async def test_reauth_flow(hass: HomeAssistant, fake: FakeHermes) -> None:
@@ -178,3 +191,139 @@ async def test_reauth_flow(hass: HomeAssistant, fake: FakeHermes) -> None:
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reauth_successful"
     assert entry.data[CONF_API_KEY] == API_KEY
+
+
+async def test_reconfigure_flow_changes_the_connection_and_keeps_the_key(
+    hass: HomeAssistant, fake: FakeHermes, aiohttp_server
+) -> None:
+    """A new URL is checked and stored with the model it serves; an empty key field keeps the stored key."""
+    entry = _entry(fake, **{CONF_API_KEY: API_KEY})
+    entry.add_to_hass(hass)
+    moved = FakeHermes(models=["voice"])
+    moved_url = str((await aiohttp_server(moved.app())).make_url("/v1"))
+
+    result = await entry.start_reconfigure_flow(hass)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "reconfigure"
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_URL: "https://user:pw@hermes.lan/v1", CONF_VERIFY_SSL: True}
+    )
+    assert result["errors"] == {"base": "url_credentials"}
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_URL: moved_url, CONF_VERIFY_SSL: False}
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert dict(entry.data) == {CONF_URL: moved_url, CONF_API_KEY: API_KEY, CONF_VERIFY_SSL: False, CONF_MODEL: "voice"}
+    assert entry.unique_id == moved_url
+    assert list(entry.subentries) == [AGENT_ID]  # the agents are kept
+    assert moved.headers[0]["Authorization"] == f"Bearer {API_KEY}"
+
+
+async def test_reconfigure_flow_takes_a_new_key_and_refuses_another_entrys_url(
+    hass: HomeAssistant, fake: FakeHermes, aiohttp_server
+) -> None:
+    """The same URL may be kept (to change only the key); a URL that another entry uses is refused."""
+    entry = _entry(fake)
+    entry.add_to_hass(hass)
+    other_url = str((await aiohttp_server(FakeHermes().app())).make_url("/v1"))
+    MockConfigEntry(domain=DOMAIN, unique_id=other_url, version=2, data={CONF_URL: other_url}).add_to_hass(hass)
+
+    result = await entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_URL: other_url, CONF_API_KEY: API_KEY, CONF_VERIFY_SSL: True}
+    )
+    assert result["errors"] == {"base": "already_configured"}
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_URL: fake.url, CONF_API_KEY: API_KEY, CONF_VERIFY_SSL: True}
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert entry.data[CONF_API_KEY] == API_KEY
+
+
+def _suggested(schema, section_name: str | None = None) -> dict:
+    """The suggested values of a form schema (or of one of its sections)."""
+    fields = schema.schema if section_name is None else schema.schema[section_name].schema.schema
+    return {
+        str(key): key.description["suggested_value"]
+        for key in fields
+        if getattr(key, "description", None) and "suggested_value" in key.description
+    }
+
+
+NEW_AGENT = {
+    CONF_NAME: "Kids room",
+    CONF_INSTRUCTIONS: "Talk to a child.",
+    CONF_SPEAK_PROGRESS: False,
+    CONF_STRIP_MARKDOWN: True,
+    CONF_SEND_CONTEXT: False,
+    CONF_CONVERSATION_SCOPE: "satellite_daily",
+    "advanced": {CONF_TIMEOUT: 30, CONF_CONVERSATION_PREFIX: " kids ", CONF_TOOL_DETAILS: False},
+    "spoken_errors": {**DEFAULT_SPEECH, "speech_timeout": "Dat duurde te lang."},
+}
+
+
+async def test_add_agent_flow(hass: HomeAssistant, fake: FakeHermes) -> None:
+    """A second agent on the same profile: the form shows the defaults and stores what was entered."""
+    entry = _entry(fake)
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, SUBENTRY_CONVERSATION), context={"source": config_entries.SOURCE_USER}
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "init"
+    shown = _suggested(result["data_schema"])
+    assert shown[CONF_NAME] == "hermes-agent"
+    assert shown[CONF_INSTRUCTIONS] == DEFAULT_OPTIONS[CONF_INSTRUCTIONS]
+    assert shown[CONF_CONVERSATION_SCOPE] == "conversation"
+    assert _suggested(result["data_schema"], "advanced")[CONF_TIMEOUT] == DEFAULT_OPTIONS[CONF_TIMEOUT]
+    assert _suggested(result["data_schema"], "spoken_errors") == DEFAULT_SPEECH
+
+    result = await hass.config_entries.subentries.async_configure(result["flow_id"], NEW_AGENT)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["title"] == "Kids room"
+    # Sections are flattened, and only the sentence that differs from its default is stored.
+    assert result["data"] == {
+        CONF_INSTRUCTIONS: "Talk to a child.",
+        CONF_SPEAK_PROGRESS: False,
+        CONF_STRIP_MARKDOWN: True,
+        CONF_SEND_CONTEXT: False,
+        CONF_CONVERSATION_SCOPE: "satellite_daily",
+        CONF_TIMEOUT: 30,
+        CONF_CONVERSATION_PREFIX: "kids",
+        CONF_TOOL_DETAILS: False,
+        "speech_timeout": "Dat duurde te lang.",
+    }
+    assert len(entry.subentries) == 2
+
+
+async def test_change_agent_flow(hass: HomeAssistant, fake: FakeHermes) -> None:
+    """Changing an agent shows what is stored; clearing fields falls back to no instructions and defaults."""
+    entry = _entry(fake)
+    entry.add_to_hass(hass)
+    hass.config_entries.async_update_subentry(
+        entry, entry.subentries[AGENT_ID], data={**DEFAULT_OPTIONS, "speech_busy": "Even geduld."}
+    )
+    result = await entry.start_subentry_reconfigure_flow(hass, AGENT_ID)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "init"
+    assert _suggested(result["data_schema"], "spoken_errors")["speech_busy"] == "Even geduld."
+
+    cleared = {
+        CONF_NAME: "Living room",
+        CONF_SPEAK_PROGRESS: True,
+        CONF_STRIP_MARKDOWN: False,
+        CONF_SEND_CONTEXT: True,
+        CONF_CONVERSATION_SCOPE: "conversation",
+        "advanced": {CONF_TIMEOUT: 90, CONF_CONVERSATION_PREFIX: "homeassistant", CONF_TOOL_DETAILS: True},
+        "spoken_errors": {},
+    }
+    result = await hass.config_entries.subentries.async_configure(result["flow_id"], cleared)
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    agent = entry.subentries[AGENT_ID]
+    assert agent.title == "Living room"
+    assert dict(agent.data) == {**DEFAULT_OPTIONS, CONF_INSTRUCTIONS: "", CONF_STRIP_MARKDOWN: False, CONF_TIMEOUT: 90}

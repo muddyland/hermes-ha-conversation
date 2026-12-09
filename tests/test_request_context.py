@@ -1,8 +1,9 @@
-"""Tests for the request context line: which satellite, device and area a request came from."""
+"""Tests for what a request says about its origin: the request context line and the conversation name."""
 
 from __future__ import annotations
 
 import pytest
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components import conversation
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import area_registry as ar
@@ -12,6 +13,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.hermes_conversation.const import DEFAULT_INSTRUCTIONS
 
+from .conftest import update_agent
 from .fake_hermes import FakeHermes
 
 ENTITY_ID = "conversation.hermes_agent"
@@ -164,7 +166,7 @@ async def test_send_context_off_sends_no_context(
     kitchen: ar.AreaEntry,
 ) -> None:
     """With the Send request context option off, a satellite request gets only the instructions."""
-    hass.config_entries.async_update_entry(config_entry, options={**config_entry.options, "send_context": False})
+    update_agent(hass, config_entry, send_context=False)
     assert await hass.config_entries.async_setup(config_entry.entry_id)
     _register_satellite(hass, satellite_entry, satellite_device, area_id=kitchen.id)
     await _converse(hass, satellite_id=SATELLITE, device_id=satellite_device.id, language="en")
@@ -208,3 +210,67 @@ async def test_satellite_entity_area_wins_over_its_device_area(
     _register_satellite(hass, satellite_entry, satellite_device, area_id=kitchen.id)
     await _converse(hass, satellite_id=SATELLITE, device_id=satellite_device.id, language="en")
     assert ", area Kitchen, " in fake.requests[0]["instructions"]
+
+
+async def test_signed_in_user_is_named(hass: HomeAssistant, fake: FakeHermes, setup_entry: MockConfigEntry) -> None:
+    """A request typed by a signed-in person names them; Home Assistant's own system users are not people."""
+    alice = await hass.auth.async_create_user("Alice")
+    system = await hass.auth.async_create_system_user("Supervisor")
+    for user_id in (alice.id, system.id, "no-such-user"):
+        await conversation.async_converse(hass, "hi", None, Context(user_id=user_id), agent_id=ENTITY_ID, language="en")
+    assert [request["instructions"] for request in fake.requests] == [
+        f"{DEFAULT_INSTRUCTIONS}\n\nRequest context: user Alice, language en.",
+        DEFAULT_INSTRUCTIONS,
+        DEFAULT_INSTRUCTIONS,
+    ]
+
+
+async def test_default_scope_names_the_conversation_after_the_home_assistant_conversation(
+    hass: HomeAssistant, fake: FakeHermes, setup_entry: MockConfigEntry
+) -> None:
+    """Also for a satellite: each Home Assistant conversation is its own Hermes conversation."""
+    result = await conversation.async_converse(hass, "hi", None, Context(), agent_id=ENTITY_ID, satellite_id=SATELLITE)
+    assert fake.requests[0]["conversation"] == f"homeassistant-{result.conversation_id}"
+
+
+@pytest.mark.parametrize(
+    ("scope", "first_day", "next_day"),
+    [
+        ("satellite", "kitchen-assist_satellite-kitchen_voice_pe_assist_satellite", None),
+        (
+            "satellite_daily",
+            "kitchen-assist_satellite-kitchen_voice_pe_assist_satellite-2026-12-09",
+            "kitchen-assist_satellite-kitchen_voice_pe_assist_satellite-2026-12-10",
+        ),
+    ],
+)
+async def test_satellite_scope_keeps_one_conversation_per_satellite(
+    hass: HomeAssistant,
+    fake: FakeHermes,
+    config_entry: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+    scope: str,
+    first_day: str,
+    next_day: str | None,
+) -> None:
+    """Separate Home Assistant conversations from one satellite share a Hermes conversation, per day or forever.
+
+    The name holds no dot (the entity id's is replaced). A typed request has no satellite and keeps its own.
+    """
+    await hass.config.async_set_time_zone("Europe/Amsterdam")
+    freezer.move_to("2026-12-09 22:30:00+00:00")  # 23:30 local time
+    update_agent(hass, config_entry, conversation_scope=scope, conversation_prefix="kitchen")
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+
+    for _ in range(2):  # two separate Home Assistant conversations
+        await conversation.async_converse(hass, "hi", None, Context(), agent_id=ENTITY_ID, satellite_id=SATELLITE)
+    typed = await conversation.async_converse(hass, "hi", None, Context(), agent_id=ENTITY_ID)
+    freezer.move_to("2026-12-09 23:30:00+00:00")  # past local midnight
+    await conversation.async_converse(hass, "hi", None, Context(), agent_id=ENTITY_ID, satellite_id=SATELLITE)
+
+    assert [request["conversation"] for request in fake.requests] == [
+        first_day,
+        first_day,
+        f"kitchen-{typed.conversation_id}",
+        next_day or first_day,
+    ]

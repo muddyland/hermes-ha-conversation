@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -213,6 +214,14 @@ def check_version(manifest: dict, problems: list[str]) -> None:
     heading, _ = changelog_section(version)
     if heading is None:
         problems.append(f"CHANGELOG.md: no '## {version}' section for the manifest version")
+    pyproject = ROOT / "pyproject.toml"
+    try:
+        project_version = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("project", {}).get("version")
+    except (OSError, tomllib.TOMLDecodeError) as err:
+        problems.append(f"{rel(pyproject)}: cannot read: {err}")
+    else:
+        if project_version != version:
+            problems.append(f"{rel(pyproject)}: version {project_version!r} does not match manifest {version!r}")
     tag = os.environ.get("CI_COMMIT_TAG", "")
     if tag:
         if tag.removeprefix("v") != version:
@@ -249,7 +258,8 @@ def main(argv: list[str]) -> int:
         for problem in problems:
             print(f"FAIL {problem}")
         return 1
-    print(f"OK {DOMAIN} {manifest['version'] if manifest else ''}: manifest, hacs.json, strings and changelog")
+    version = manifest["version"] if manifest else ""
+    print(f"OK {DOMAIN} {version}: manifest, hacs.json, strings, changelog and pyproject version")
     return 0
 
 

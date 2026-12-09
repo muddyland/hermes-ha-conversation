@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from homeassistant.components import conversation
 from homeassistant.config_entries import SOURCE_REAUTH
@@ -10,15 +12,9 @@ from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import chat_session, intent, llm
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.hermes_conversation.const import (
-    AUTH_ERROR_SPEECH,
-    DEFAULT_INSTRUCTIONS,
-    DOMAIN,
-    ERROR_SPEECH,
-    NO_ANSWER_SPEECH,
-    RESPONSE_ERROR_SPEECH,
-)
+from custom_components.hermes_conversation.const import DEFAULT_INSTRUCTIONS, DEFAULT_SPEECH, DOMAIN
 
+from .conftest import agent_subentry, update_agent
 from .fake_hermes import (
     API_KEY,
     FakeHermes,
@@ -34,6 +30,12 @@ from .fake_hermes import (
 )
 
 ENTITY_ID = "conversation.hermes_agent"
+ERROR_SPEECH = DEFAULT_SPEECH["speech_unreachable"]
+TIMEOUT_SPEECH = DEFAULT_SPEECH["speech_timeout"]
+BUSY_SPEECH = DEFAULT_SPEECH["speech_busy"]
+AUTH_ERROR_SPEECH = DEFAULT_SPEECH["speech_auth"]
+RESPONSE_ERROR_SPEECH = DEFAULT_SPEECH["speech_error"]
+NO_ANSWER_SPEECH = DEFAULT_SPEECH["speech_no_answer"]
 
 
 async def _converse(hass: HomeAssistant, text: str = "What's the weather?", conversation_id: str | None = None):
@@ -276,7 +278,7 @@ async def test_speak_progress_off_skips_commentary(
     hass: HomeAssistant, fake: FakeHermes, config_entry: MockConfigEntry
 ) -> None:
     """With speak_progress off only the final answer is spoken."""
-    hass.config_entries.async_update_entry(config_entry, options={**config_entry.options, "speak_progress": False})
+    update_agent(hass, config_entry, speak_progress=False)
     assert await hass.config_entries.async_setup(config_entry.entry_id)
     fake.stream = [*commentary_item("One sec, I need to check a few things."), *simple_stream("It's sunny.")]
     result = await _converse(hass)
@@ -287,10 +289,7 @@ async def test_options_prefix_instructions_and_extra_prompt(
     hass: HomeAssistant, fake: FakeHermes, config_entry: MockConfigEntry
 ) -> None:
     """Custom prefix and instructions are used; HA's extra system prompt is appended; empty means none."""
-    hass.config_entries.async_update_entry(
-        config_entry,
-        options={**config_entry.options, "conversation_prefix": "kitchen", "instructions": "Be terse."},
-    )
+    update_agent(hass, config_entry, conversation_prefix="kitchen", instructions="Be terse.")
     assert await hass.config_entries.async_setup(config_entry.entry_id)
     await conversation.async_converse(
         hass, "hi", None, Context(), agent_id=ENTITY_ID, extra_system_prompt="Ask if the door should be locked."
@@ -298,7 +297,7 @@ async def test_options_prefix_instructions_and_extra_prompt(
     assert fake.requests[0]["conversation"].startswith("kitchen-")
     assert fake.requests[0]["instructions"] == "Be terse.\n\nAsk if the door should be locked."
 
-    hass.config_entries.async_update_entry(config_entry, options={**config_entry.options, "instructions": ""})
+    update_agent(hass, config_entry, instructions="")
     await hass.async_block_till_done()
     await _converse(hass)
     assert fake.requests[1]["instructions"] is None
@@ -315,6 +314,8 @@ async def test_question_continues_conversation(hass: HomeAssistant, fake: FakeHe
     ("change", "speech"),
     [
         ({"responses_status": 503}, ERROR_SPEECH),
+        ({"responses_status": 429}, BUSY_SPEECH),
+        ({"raw_json_body": "{not json"}, RESPONSE_ERROR_SPEECH),
         ({"stream": [message_added(), text_delta("Part"), failed("provider exploded")]}, RESPONSE_ERROR_SPEECH),
         ({"stream": [b": keepalive\n\n"]}, ERROR_SPEECH),
     ],
@@ -341,12 +342,151 @@ async def test_errors_become_spoken_error(
 
 async def test_timeout_is_spoken_error(hass: HomeAssistant, fake: FakeHermes, config_entry: MockConfigEntry) -> None:
     """The configured timeout bounds a turn."""
-    hass.config_entries.async_update_entry(config_entry, options={**config_entry.options, "timeout": 0.2})
+    update_agent(hass, config_entry, timeout=0.2)
     assert await hass.config_entries.async_setup(config_entry.entry_id)
     fake.stream = [message_added(), text_delta("slow"), completed("slow")]
     fake.chunk_delay = 0.5
     result = await _converse(hass)
+    assert result.response.speech["plain"]["speech"] == TIMEOUT_SPEECH
+
+
+async def test_silent_stream_is_reported_as_unreachable(
+    hass: HomeAssistant, fake: FakeHermes, setup_entry: MockConfigEntry
+) -> None:
+    """A stream that stops sending even keepalives ends the turn long before the turn timeout."""
+    setup_entry.runtime_data.idle_timeout = 0.2
+    fake.stream = [message_added(), text_delta("One sec."), completed("One sec.")]
+    fake.stall_after = 2
+    result = await _converse(hass)
     assert result.response.speech["plain"]["speech"] == ERROR_SPEECH
+
+
+async def test_spoken_errors_can_be_replaced(
+    hass: HomeAssistant, fake: FakeHermes, config_entry: MockConfigEntry
+) -> None:
+    """An agent's own sentences replace the defaults, for example in another language."""
+    update_agent(hass, config_entry, speech_unreachable="Hermes is niet bereikbaar.", speech_no_answer="Klaar.")
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    fake.responses_status = 503
+    result = await _converse(hass)
+    assert result.response.speech["plain"]["speech"] == "Hermes is niet bereikbaar."
+
+    fake.responses_status = 200
+    fake.stream = [*function_call("web_search", "{}"), *function_call_output("sunny"), completed("")]
+    result = await _converse(hass)
+    assert result.response.speech["plain"]["speech"] == "Klaar."
+
+    fake.responses_status = 429  # not replaced: the default
+    result = await _converse(hass)
+    assert result.response.speech["plain"]["speech"] == BUSY_SPEECH
+
+
+MARKDOWN_STREAM = [
+    message_added(output_index=0),
+    text_delta("**Sure**, let me ", output_index=0),
+    text_delta("check [the forecast](https://weather.example/ams", output_index=0),
+    text_delta(").", output_index=0),
+    *function_call("web_search", '{"query": "weather"}'),
+    *function_call_output("sunny"),
+    text_delta("\n- It is *sunny*", output_index=0),
+    text_delta(" and `18` degrees.", output_index=0),
+    completed("ignored"),
+]
+
+
+async def test_markdown_is_removed_before_speech(
+    hass: HomeAssistant, fake: FakeHermes, setup_entry: MockConfigEntry
+) -> None:
+    """Markup the model wrote anyway is not read out; the text before a tool call is still released."""
+    fake.stream = MARKDOWN_STREAM
+    result, deltas, turn = await _converse_listening(hass)
+    assert [c.content for c in turn if c.role == "assistant"] == [
+        "Sure, let me check the forecast.\n\n",
+        "It is sunny and 18 degrees.",
+    ]
+    before_tool = deltas[: next(i for i, d in enumerate(deltas) if "tool_calls" in d)]
+    assert "".join(d.get("content", "") for d in before_tool) == "Sure, let me check the forecast.\n\n"
+    assert result.response.speech["plain"]["speech"] == "It is sunny and 18 degrees."
+
+
+async def test_markdown_filter_can_be_turned_off(
+    hass: HomeAssistant, fake: FakeHermes, config_entry: MockConfigEntry
+) -> None:
+    """With the option off the text reaches Home Assistant as Hermes wrote it."""
+    update_agent(hass, config_entry, strip_markdown=False)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    fake.stream = MARKDOWN_STREAM
+    result = await _converse(hass)
+    assert result.response.speech["plain"]["speech"] == "- It is *sunny* and `18` degrees."
+
+
+LONG = "x" * 5000
+
+
+async def test_tool_arguments_are_shortened_in_the_chat_log(
+    hass: HomeAssistant, fake: FakeHermes, setup_entry: MockConfigEntry
+) -> None:
+    """Arguments can hold file contents or secrets; the chat log keeps only the start of each string."""
+    arguments = {"path": "/tmp/a", "content": LONG, "nested": {"lines": [LONG, 3]}}
+    fake.stream = [
+        *function_call("write_file", json.dumps(arguments)),
+        *function_call_output("ok"),
+        text_delta("Saved."),
+        completed("Saved."),
+    ]
+    _result, _deltas, turn = await _converse_listening(hass)
+    args = turn[0].tool_calls[0].tool_args
+    assert args["path"] == "/tmp/a"
+    assert args["content"] == "x" * 200 + "…"
+    assert args["nested"] == {"lines": ["x" * 200 + "…", 3]}
+    assert LONG not in str(turn)
+
+
+async def test_tool_details_off_keeps_only_tool_names(
+    hass: HomeAssistant, fake: FakeHermes, config_entry: MockConfigEntry
+) -> None:
+    """With tool details off neither arguments nor output reach the chat log, and speech still works."""
+    update_agent(hass, config_entry, tool_details=False)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    fake.stream = [
+        text_delta("One sec."),
+        *function_call("terminal", '{"command": "cat /etc/secret"}'),
+        *function_call_output("hunter2"),
+        text_delta("Done."),
+        completed("ignored"),
+    ]
+    result, deltas, turn = await _converse_listening(hass)
+    ack, tool_result, _answer = turn
+    assert (ack.tool_calls[0].tool_name, ack.tool_calls[0].tool_args) == ("terminal", {})
+    assert tool_result.result.data == {"output": ""}
+    assert "secret" not in str(turn) and "hunter2" not in str(turn)
+    assert {"content": "\n\n"} in deltas
+    assert result.response.speech["plain"]["speech"] == "Done."
+
+
+async def test_two_agents_on_one_profile_have_their_own_settings(hass: HomeAssistant, fake: FakeHermes) -> None:
+    """Each subentry is its own conversation entity with its own instructions and conversation prefix."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="hermes-agent",
+        unique_id=fake.url,
+        version=2,
+        data={"url": fake.url, "api_key": API_KEY, "verify_ssl": True, "model": "hermes-agent"},
+        subentries_data=[
+            agent_subentry("Office", "office", instructions="Be thorough.", conversation_prefix="office"),
+            agent_subentry("Kids room", "kids", instructions="Talk to a child.", conversation_prefix="kids"),
+        ],
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    for agent_id in ("conversation.office", "conversation.kids_room"):
+        await conversation.async_converse(hass, "hi", None, Context(), agent_id=agent_id)
+    assert [(r["instructions"], r["conversation"].split("-")[0]) for r in fake.requests] == [
+        ("Be thorough.", "office"),
+        ("Talk to a child.", "kids"),
+    ]
 
 
 async def test_auth_error_starts_reauth(hass: HomeAssistant, fake: FakeHermes, setup_entry: MockConfigEntry) -> None:

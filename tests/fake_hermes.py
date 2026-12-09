@@ -143,6 +143,9 @@ class FakeHermes:
     responses_status: int = 200
     stream: list[bytes] = field(default_factory=lambda: simple_stream("Hello", " there."))
     json_body: dict[str, Any] | None = None
+    raw_json_body: str | None = None  # sent as application/json exactly as given, valid or not
+    redirect_to: str | None = None  # answer every request with a 307 to this address
+    stall_after: int | None = None  # after this many stream chunks, go silent (connection stays open)
     chunk_delay: float = 0.0
     requests: list[dict[str, Any]] = field(default_factory=list)
     headers: list[dict[str, str]] = field(default_factory=list)
@@ -156,6 +159,8 @@ class FakeHermes:
 
     def _auth_ok(self, request: web.Request) -> bool:
         self.headers.append(dict(request.headers))
+        if self.redirect_to:
+            raise web.HTTPTemporaryRedirect(self.redirect_to)
         return request.headers.get("Authorization") == f"Bearer {API_KEY}"
 
     async def _models(self, request: web.Request) -> web.StreamResponse:
@@ -171,11 +176,15 @@ class FakeHermes:
         self.requests.append(await request.json())
         if self.responses_status != 200:
             return web.json_response({"error": {"message": "boom"}}, status=self.responses_status)
+        if self.raw_json_body is not None:
+            return web.Response(text=self.raw_json_body, content_type="application/json")
         if self.json_body is not None:
             return web.json_response(self.json_body)
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
         await resp.prepare(request)
-        for chunk in self.stream:
+        for sent, chunk in enumerate(self.stream):
+            if sent == self.stall_after:
+                await asyncio.sleep(30)
             if self.chunk_delay:
                 await asyncio.sleep(self.chunk_delay)
             await resp.write(chunk)

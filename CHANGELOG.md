@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.3.0 (Unreleased)
+
+Upgrading from 0.2: the existing entry is migrated on the first start. Its agent keeps its entity id, its
+device and all its settings, so voice assistants that use it need no change. The settings moved from the
+integration's Configure dialog to the agent (see below).
+
+- **Several agents per profile.** A conversation agent is now a subentry of the integration entry, with its
+  own name, instructions and settings. Add more with **Add conversation agent**, for example a terse one for
+  the office and a patient one for the children's room, both on the same Hermes profile.
+- **Conversation memory** option: how long Hermes keeps the thread. Besides the Home Assistant conversation
+  (which ends after five idle minutes) a satellite can keep one conversation per day, or one that never
+  resets, so a follow-up an hour later still has its context.
+- **Markdown is removed before speech** (new option, on by default): asterisks, backticks, heading and list
+  markers and link addresses a model writes despite the instructions are no longer read out.
+- **A dead connection is noticed within a minute.** Hermes sends a keepalive every 10 seconds while a turn
+  runs; a stream that sends nothing for 60 seconds now ends the turn instead of waiting for the whole turn
+  timeout (up to 10 minutes).
+- **Clearer spoken errors.** A turn that runs past the timeout says so ("that took too long"), and Hermes at
+  its limit of concurrent runs (HTTP 429) says it is busy, instead of "couldn't reach Hermes" and "ran into a
+  problem". Every spoken error can be replaced per agent, for example with a sentence in another language.
+- The request context names the signed-in user for requests typed in the Assist dialog or sent from the app
+  (`user Alice`). Satellite requests carry no user and are unchanged.
+- **Reconfigure**: the URL, the API key and certificate checking can be changed without removing the entry.
+  A renamed profile is followed automatically: the model id is refreshed from `/models` at every start.
+- Security:
+  - Tool arguments are shortened to 200 characters per value in Home Assistant's conversation log, as tool
+    output already was (500). They can hold file contents or command lines. The new **Record tool details**
+    option keeps only the tool names.
+  - Redirects are not followed, so the API key and the conversation only go to the configured URL.
+  - A URL with `user:password@` is refused. One stored by an older version is shown without it in logs and
+    diagnostics.
+  - Diagnostics no longer include the instructions text.
+  - Adding an `http://` URL to another machine asks for confirmation first, because the key and everything
+    said travel unencrypted.
+- A non-streaming reply that is not valid JSON, or not a JSON object, is a spoken error instead of an
+  unhandled exception. A single stream line is limited to 16 MiB.
+- `scripts/validate.py` also checks that the version in `pyproject.toml` matches the manifest.
+
 ## 0.2.1 (Unreleased)
 
 - The acknowledgement before a tool call ("Let me look that up.") is now spoken while the tool runs with

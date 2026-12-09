@@ -31,7 +31,8 @@ you want Hermes to control devices, give the profile a tool for that (for exampl
   audio ◄──────────── (streams as text arrives)
 ```
 
-Each Assist conversation maps to a named Hermes conversation, `<prefix>-<Home Assistant conversation id>`.
+Each Assist conversation maps to a named Hermes conversation, `<prefix>-<Home Assistant conversation id>` by
+default (a satellite can also keep one conversation per day, see [Conversation memory](#conversation-memory)).
 Hermes keeps the history for that name on the server, so Home Assistant sends only the new sentence on each
 turn. The reply is streamed, so text-to-speech can start before Hermes has finished. Hermes's tool calls are
 passed on to Home Assistant as external tool calls: Assist only starts speaking a reply early once it has more
@@ -98,24 +99,69 @@ URL forms:
 - `https://hermes.example.lan/v1` — behind a TLS reverse proxy (see [Serving over TLS](#serving-over-tls)).
 
 The integration checks the URL and key with `GET <url>/models` before saving. The entry is named after the
-model id the server advertises, which is the profile name (`hermes-agent` for the default profile). Add the
-integration once per profile if you want more than one agent.
+model id the server advertises, which is the profile name (`hermes-agent` for the default profile). A URL
+with `user:password@` in it is refused, redirects are not followed, and an `http://` URL to another machine
+asks for confirmation first, because the key and everything said would cross the network unencrypted.
 
-### Options
+To change the URL, the key or certificate checking later, use **Reconfigure** in the entry's menu. The agents
+and their settings are kept. Add the integration once per Hermes profile; one profile can serve several
+agents.
 
-Open the integration's **Configure** dialog to change:
+### Agents
 
-| Option | Default | Description |
+An entry starts with one conversation agent, named after the profile. An agent is what you pick as
+**Conversation agent** in a voice assistant. **Add conversation agent** on the integration's page adds another
+one on the same profile, with its own name and settings: a terse one for the office and a patient one for the
+children's room, say. Agents share the profile's model, tools and memory; give them different conversation
+prefixes if they should not share conversation history. Open an agent's **Reconfigure** dialog to change:
+
+| Setting | Default | Description |
 |---|---|---|
+| Name | The profile name | Name of the agent in Home Assistant. |
 | Instructions | Short spoken replies: no markdown, lists or URLs; the user is talking through a voice assistant; say one short sentence before using a tool. | Sent as `instructions` on every request. Hermes layers it on top of the profile's own system prompt. |
-| Speak progress | On | Speak Hermes's commentary — the short text the model writes alongside tool calls, such as "One sec, I need to check a few things" — ahead of the final answer. Off: only the final answer is spoken. |
-| Send request context | On | Add a line to the instructions saying which satellite, area and device a voice request came from, and its language (see [Which satellite asked](#which-satellite-asked)). Off: nothing is added. |
-| Timeout | 120 s (10–600) | Longest the integration waits for a turn to finish. Tool-heavy turns can take a while. |
-| Conversation prefix | `homeassistant` | Prefix of the Hermes conversation name. Change it if several Home Assistant instances talk to the same profile. |
+| Speak progress messages | On | Speak Hermes's commentary — the short text the model writes alongside tool calls, such as "One sec, I need to check a few things" — ahead of the final answer. Off: only the final answer is spoken. |
+| Remove markdown from replies | On | Take asterisks, backticks, heading and list markers and link addresses out of the reply before it is spoken. Models sometimes write them despite the instructions, and a speaker reads them out as symbols. |
+| Send request context | On | Add a line to the instructions saying which satellite, area and device a voice request came from, the signed-in user if there is one, and the language (see [Which satellite asked](#which-satellite-asked)). Off: nothing is added. |
+| Conversation memory | Until the conversation ends | How long Hermes keeps the thread (see [Conversation memory](#conversation-memory)). |
+
+Under **Advanced**:
+
+| Setting | Default | Description |
+|---|---|---|
+| Timeout | 120 s (10–600) | Longest the integration waits for a turn to finish. Tool-heavy turns can take a while. Separately, a stream that sends nothing at all for 60 s ends the turn as a lost connection; Hermes sends a keepalive every 10 s while it works, so a slow tool does not trigger this. |
+| Conversation prefix | `homeassistant` | Prefix of the Hermes conversation name. Change it if several agents or several Home Assistant instances talk to the same profile and should not share history. |
+| Record tool details | On | Keep the arguments and output of Hermes's tool calls in Home Assistant's conversation log, shortened to 200 and 500 characters. Off: only the tool names are kept. |
+
+Under **Spoken error messages** you can replace what is said when a turn fails, for example with sentences in
+your own language:
+
+| Failure | Default |
+|---|---|
+| Hermes cannot be reached | "Sorry, I couldn't reach Hermes." |
+| The turn took longer than the timeout | "Sorry, that took too long, so I stopped." |
+| Hermes is at its limit of concurrent runs | "Sorry, Hermes is busy right now. Try again in a moment." |
+| The API key was rejected | "Sorry, Hermes rejected my API key. Please re-authenticate the integration." |
+| Hermes reported an error | "Sorry, Hermes ran into a problem answering that." |
+| Hermes finished without a spoken answer | "Hermes finished without saying anything more." |
 
 Speak progress only has something to speak if the profile sends commentary: leave
 `display.interim_assistant_messages` enabled for the profile's API server (it is on by default; setting it to
 `false` under `display:` or `display.platforms.api_server` suppresses commentary).
+
+### Conversation memory
+
+Hermes keeps one history per named conversation, and the agent decides what a conversation covers:
+
+| Choice | Hermes conversation name | Effect |
+|---|---|---|
+| Until the conversation ends (default) | `<prefix>-<Home Assistant conversation id>` | Home Assistant ends a conversation after five minutes without a request. The next sentence starts without context. |
+| One conversation per satellite per day | `<prefix>-<satellite entity id>-<date>` | Everything said to one satellite on one day (local time) is one thread, so "what about tomorrow?" an hour later still works. |
+| One conversation per satellite, never reset | `<prefix>-<satellite entity id>` | One endless thread per satellite. It only grows: old topics keep influencing answers, and how a very long history is handled is up to Hermes. |
+
+The satellite choices apply to requests from a voice satellite. Requests typed in the Assist dialog have no
+satellite and always use the first form. In a conversation name the dot of the entity id is written as a
+dash. A longer thread also means everyone using that satellite shares it: what one person asked in the
+morning is context for whoever speaks next.
 
 ### Which satellite asked
 
@@ -128,8 +174,9 @@ Request context: Home Assistant satellite assist_satellite.kitchen_voice_pe_assi
 Hermes can then answer where the user is, also later: a background job that finishes after the turn can speak
 its result on the same satellite with `assist_satellite.announce` (or ask a follow-up with
 `assist_satellite.ask_question` / `assist_satellite.start_conversation`), given a Home Assistant tool that can
-call services. Parts Home Assistant does not know (no area, no friendly name) are left out; requests typed in
-the Assist dialog have no satellite or device and get no line. See
+call services. Parts Home Assistant does not know (no area, no friendly name) are left out. Requests typed in
+the Assist dialog or sent from the app have no satellite; they name the signed-in user instead
+(`Request context: user Alice, language en.`), and get no line when there is no user either. See
 [docs/architecture.md](docs/architecture.md#request-context) for where each part comes from.
 
 ### Serving over TLS
@@ -139,8 +186,9 @@ The Hermes API server has no TLS of its own. To use an `https://` URL, keep the 
 
 - **No buffering** (`proxy_buffering off` in nginx). Replies are Server-Sent Events; a buffering proxy holds
   back the acknowledgement until the answer is done, so nothing is spoken early.
-- **A read timeout of at least 660 s.** Hermes only sends keepalive comments during a long tool call, and the
-  integration's turn timeout goes up to 600 s; the proxy must not give up first.
+- **A read timeout of at least 660 s.** The integration's turn timeout goes up to 600 s; the proxy must not
+  give up first. (Hermes sends a keepalive comment every 10 s during a long tool call, which keeps most
+  proxies from timing out anyway.)
 
 nginx example, inside the `server` block that holds the certificate for `hermes.example.lan`:
 
@@ -165,7 +213,7 @@ then uses `https://hermes.example.lan/v1` with Verify SSL certificate on.
 ### Use it in an Assist pipeline
 
 1. **Settings → Voice assistants**, open (or add) an assistant.
-2. Set **Conversation agent** to the Hermes Conversation entity.
+2. Set **Conversation agent** to one of the integration's agents.
 3. Turn on **Prefer handling commands locally** if you want Home Assistant's built-in intents ("turn on the
    kitchen light", timers) handled locally and fast, with everything else going to Hermes. With it off, every
    sentence goes to Hermes.
@@ -182,8 +230,14 @@ then uses `https://hermes.example.lan/v1` with Verify SSL certificate on.
 - **The key travels in plain text over `http://`.** On a LAN, anyone who can sniff traffic between Home
   Assistant and Hermes can read the key and the conversation. Put Hermes behind a TLS reverse proxy and use an
   `https://` URL if that matters on your network ([Serving over TLS](#serving-over-tls)).
-- The API key is stored in Home Assistant's config entry storage and redacted in diagnostics downloads. It is
-  never logged.
+- **A longer conversation memory is shared.** With one conversation per satellite, whoever speaks next
+  continues the previous speaker's thread. Keep the default for satellites in shared rooms if that matters.
+- **Home Assistant's conversation log shows what Hermes's tools did.** Tool arguments and output are kept
+  there shortened (200 and 500 characters), visible to Home Assistant administrators in the voice assistant
+  debug view. Turn **Record tool details** off for an agent whose tools handle secrets.
+- The API key is stored in Home Assistant's config entry storage and redacted in diagnostics downloads, as
+  are the instructions. It is never logged, redirects are not followed, and URLs are logged without
+  credentials or query strings.
 
 ## Troubleshooting
 
@@ -191,12 +245,15 @@ then uses `https://hermes.example.lan/v1` with Verify SSL certificate on.
 |---|---|
 | "Failed to connect" when adding | Is the API server listening on a non-loopback address (`API_SERVER_HOST=0.0.0.0`)? `curl http://<host>:8642/v1/health` from the Home Assistant host. Firewall. |
 | "Invalid authentication" | The key must be the profile's `API_SERVER_KEY`. For `/p/<profile>/v1` URLs, the secondary profile's key. Restart the Hermes gateway after changing `.env`. |
-| Assist says "Sorry, I couldn't reach Hermes." | Hermes is down, unreachable, or returned a server error. The Home Assistant log has the details (`custom_components.hermes_conversation`). |
-| Long pause, then an error | The turn ran past the timeout option. Raise it, or give the voice profile fewer slow tools. |
+| Assist says "Sorry, I couldn't reach Hermes." | Hermes is down or unreachable, returned a server error, or the connection went silent for 60 s mid-turn (a proxy cutting or buffering the stream). The Home Assistant log has the details (`custom_components.hermes_conversation`). |
+| Assist says "Sorry, that took too long, so I stopped." | The turn ran past the agent's timeout. Raise it, or give the voice profile fewer slow tools. Hermes stops the run when Home Assistant hangs up. |
+| Assist says "Sorry, Hermes is busy right now." | Hermes answered HTTP 429: the listener's `gateway.api_server.max_concurrent_runs` is reached. Another API client may be stuck. |
+| Assist says "Sorry, Hermes ran into a problem answering that." | Hermes answered with an error: a failed run (provider down, no credits), an unknown `/p/<profile>/` prefix, or a URL that redirects. The log has the message. |
 | Silence while Hermes works | Keep the default instructions (or ask for a short sentence before tool use in your own). For models that send that sentence as commentary, also turn on Speak progress and keep `display.interim_assistant_messages` enabled. |
 | The "One sec" line is spoken only together with the answer | A reverse proxy is buffering the stream (`proxy_buffering off`), or the installed integration is an older copy that did not pass tool calls to Home Assistant. |
-| Replies read out markdown or URLs | Adjust the Instructions option; the model decides the formatting. |
-| Hermes forgets the earlier part of a conversation | Home Assistant starts a new conversation id after about five minutes without a turn, which starts a new Hermes conversation. See [docs/architecture.md](docs/architecture.md#conversations-and-sessions). |
+| Replies read out symbols or URLs | Keep **Remove markdown from replies** on; it removes markup and link addresses. A bare URL in a sentence is still read, so also ask for none in the agent's instructions. |
+| Hermes forgets the earlier part of a conversation | Home Assistant starts a new conversation id after about five minutes without a turn, which starts a new Hermes conversation. Set the agent's [Conversation memory](#conversation-memory) to keep a thread per satellite. |
+| The settings are gone from the Configure dialog | Since 0.3 they belong to the agent: open the agent's **Reconfigure** dialog on the integration's page. |
 
 For debug logs, add to `configuration.yaml`:
 

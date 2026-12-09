@@ -24,7 +24,7 @@ from homeassistant.core import HomeAssistant  # noqa: E402
 from homeassistant.setup import async_setup_component  # noqa: E402
 from pytest_homeassistant_custom_component.common import MockConfigEntry  # noqa: E402
 
-from custom_components.hermes_conversation.const import DEFAULT_OPTIONS, DOMAIN  # noqa: E402
+from custom_components.hermes_conversation.const import DEFAULT_OPTIONS, DOMAIN, SUBENTRY_CONVERSATION  # noqa: E402
 
 from .fake_hermes import API_KEY, FakeHermes  # noqa: E402
 
@@ -44,15 +44,36 @@ async def auto_enable_custom_integrations(hass: HomeAssistant, enable_custom_int
     assert await async_setup_component(hass, "homeassistant", {})
 
 
+AGENT_ID = "agent-1"
+
+
+def agent_subentry(title: str = "hermes-agent", subentry_id: str = AGENT_ID, **settings) -> dict:
+    """Subentry data for one conversation agent with the default settings, changed by ``settings``."""
+    return {
+        "data": {**DEFAULT_OPTIONS, **settings},
+        "subentry_id": subentry_id,
+        "subentry_type": SUBENTRY_CONVERSATION,
+        "title": title,
+        "unique_id": None,
+    }
+
+
+def update_agent(hass: HomeAssistant, entry: MockConfigEntry, subentry_id: str = AGENT_ID, **settings) -> None:
+    """Change settings of an agent, as its settings form does."""
+    subentry = entry.subentries[subentry_id]
+    hass.config_entries.async_update_subentry(entry, subentry, data={**subentry.data, **settings})
+
+
 @pytest.fixture
 def config_entry(hass: HomeAssistant, fake: FakeHermes) -> MockConfigEntry:
-    """A config entry for the fake server, added to hass (not set up)."""
+    """A config entry for the fake server with one agent, added to hass (not set up)."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="hermes-agent",
         unique_id=fake.url,
+        version=2,
         data={CONF_URL: fake.url, CONF_API_KEY: API_KEY, CONF_VERIFY_SSL: True, CONF_MODEL: "hermes-agent"},
-        options=dict(DEFAULT_OPTIONS),
+        subentries_data=[agent_subentry()],
     )
     entry.add_to_hass(hass)
     return entry

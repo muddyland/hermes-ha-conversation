@@ -9,16 +9,22 @@ import aiohttp
 import pytest
 
 from custom_components.hermes_conversation.api import (
+    MAX_SSE_LINE_BYTES,
     HermesAuthError,
+    HermesBusyError,
     HermesClient,
     HermesConnectionError,
     HermesResponseError,
+    HermesTimeoutError,
     ResponseStreamReader,
     SSEParser,
     TextDelta,
     ToolCall,
     ToolOutput,
+    is_plain_http_to_network,
     normalize_url,
+    redact_url,
+    url_has_credentials,
 )
 
 from .fake_hermes import (
@@ -463,12 +469,99 @@ async def test_client_connection_refused(socket_enabled: None) -> None:
 
 
 async def test_client_timeout(fake: FakeHermes) -> None:
-    """A turn that exceeds the timeout raises HermesConnectionError."""
+    """A turn that runs past the turn timeout raises HermesTimeoutError, a kind of connection error."""
     fake.stream = [message_added(), text_delta("slow"), completed("slow")]
     fake.chunk_delay = 0.5
     async with aiohttp.ClientSession() as session:
-        with pytest.raises(HermesConnectionError, match="[Tt]imed out"):
+        with pytest.raises(HermesTimeoutError, match="within 0.2s") as err:
             await _collect(HermesClient(session, fake.url, API_KEY), timeout=0.2)
+    assert isinstance(err.value, HermesConnectionError)
+
+
+async def test_client_gives_up_on_a_silent_stream_before_the_turn_timeout(fake: FakeHermes) -> None:
+    """No bytes at all for the idle timeout (Hermes sends keepalives): a dead connection, not a slow turn."""
+    fake.stream = [message_added(), text_delta("Let me check."), completed("Let me check.")]
+    fake.stall_after = 2
+    async with aiohttp.ClientSession() as session:
+        client = HermesClient(session, fake.url, API_KEY)
+        client.idle_timeout = 0.2
+        started = asyncio.get_running_loop().time()
+        with pytest.raises(HermesConnectionError, match="sent nothing for 0.2s") as err:
+            await _collect(client, timeout=20)
+        assert asyncio.get_running_loop().time() - started < 5
+    assert not isinstance(err.value, HermesTimeoutError)
+
+
+async def test_client_keepalives_hold_a_slow_stream_open(fake: FakeHermes) -> None:
+    """Keepalive comments count as activity, so a long tool call does not trip the idle timeout."""
+    fake.stream = [message_added(), *[b": keepalive\n\n"] * 6, text_delta("Done."), completed("Done.")]
+    fake.chunk_delay = 0.1
+    async with aiohttp.ClientSession() as session:
+        client = HermesClient(session, fake.url, API_KEY)
+        client.idle_timeout = 0.4
+        assert await _collect(client, timeout=20) == "Done."
+
+
+async def test_client_busy_is_its_own_error(fake: FakeHermes) -> None:
+    """HTTP 429 (the concurrent run cap) raises HermesBusyError, a kind of response error."""
+    fake.responses_status = 429
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(HermesBusyError, match="429") as err:
+            await _collect(HermesClient(session, fake.url, API_KEY))
+    assert isinstance(err.value, HermesResponseError)
+
+
+async def test_client_does_not_follow_redirects(fake: FakeHermes, aiohttp_server) -> None:
+    """A redirect is an error: the key and the conversation only ever go to the configured URL."""
+    other = FakeHermes()
+    other_server = await aiohttp_server(other.app())
+    fake.redirect_to = str(other_server.make_url("/v1/models"))
+    async with aiohttp.ClientSession() as session:
+        client = HermesClient(session, fake.url, API_KEY)
+        with pytest.raises(HermesResponseError, match="redirect"):
+            await client.async_get_models()
+        fake.redirect_to = str(other_server.make_url("/v1/responses"))
+        with pytest.raises(HermesResponseError, match="redirect"):
+            await _collect(client)
+    assert other.headers == [] and other.requests == []
+
+
+@pytest.mark.parametrize(("body", "message"), [("{not json", "not valid JSON"), ("[1, 2]", "not a JSON object")])
+async def test_client_json_fallback_with_a_broken_body(fake: FakeHermes, body: str, message: str) -> None:
+    """A JSON reply that cannot be used is a HermesResponseError, not a stray ValueError."""
+    fake.raw_json_body = body
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(HermesResponseError, match=message):
+            await _collect(HermesClient(session, fake.url, API_KEY))
+
+
+def test_sse_parser_refuses_an_endless_line() -> None:
+    """A line that never ends is cut off instead of filling memory."""
+    parser = SSEParser()
+    assert parser.feed(b"data: ok\n\n" + b"x" * MAX_SSE_LINE_BYTES) == [(None, "ok")]
+    with pytest.raises(HermesResponseError, match="too long"):
+        parser.feed(b"x")
+
+
+def test_url_helpers() -> None:
+    """Credentials and query strings stay out of what is shown; plain http to another host is detected."""
+    assert url_has_credentials("https://user:pw@hermes.lan/v1")
+    assert url_has_credentials("https://user@hermes.lan/v1")
+    assert not url_has_credentials("https://hermes.lan/v1")
+    assert redact_url("https://user:pw@hermes.lan:8443/p/voice/v1?token=abc") == "https://hermes.lan:8443/p/voice/v1"
+    assert redact_url("http://127.0.0.1:8642/v1") == "http://127.0.0.1:8642/v1"
+
+    for url in ("http://192.168.1.10:8642/v1", "http://hermes.lan/v1", "http://[fd00::1]:8642/v1"):
+        assert is_plain_http_to_network(url), url
+    for url in ("https://hermes.lan/v1", "http://127.0.0.1:8642/v1", "http://localhost:8642/v1", "http://[::1]/v1"):
+        assert not is_plain_http_to_network(url), url
+
+
+async def test_client_display_url_hides_credentials(fake: FakeHermes) -> None:
+    """The URL used in logs carries no credentials, whatever the stored URL holds."""
+    async with aiohttp.ClientSession() as session:
+        client = HermesClient(session, "https://user:pw@hermes.lan/v1", API_KEY)
+    assert client.display_url == "https://hermes.lan/v1"
 
 
 async def test_client_does_not_send_key_when_empty(fake: FakeHermes) -> None:

@@ -5,6 +5,7 @@ Independent of Home Assistant: it only needs an ``aiohttp.ClientSession``.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -20,6 +21,13 @@ SENTENCE_ENDINGS = (".", "!", "?", "…", "。", "！", "？")
 TERMINAL_OK = ("response.completed", "response.incomplete")
 TERMINAL_ERROR = ("response.failed", "response.cancelled", "error")
 
+# Hermes writes a ``: keepalive`` comment whenever a stream has been idle for 10 seconds, so a stream that
+# stays silent this long is a dead connection, not a slow tool.
+STREAM_IDLE_TIMEOUT = 60.0
+CONNECT_TIMEOUT = 15.0
+# Longest SSE line kept in memory. A line holds one JSON event; tool outputs make some of them large.
+MAX_SSE_LINE_BYTES = 16 * 1024 * 1024
+
 
 class HermesError(Exception):
     """Base error talking to Hermes."""
@@ -33,8 +41,16 @@ class HermesConnectionError(HermesError):
     """Hermes could not be reached (network error, timeout or 5xx)."""
 
 
+class HermesTimeoutError(HermesConnectionError):
+    """The turn ran longer than the turn timeout; Hermes was reachable and still working."""
+
+
 class HermesResponseError(HermesError):
     """Hermes answered, but with an error or something unexpected."""
+
+
+class HermesBusyError(HermesResponseError):
+    """Hermes refused the turn because it is at its limit (HTTP 429)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +88,33 @@ def normalize_url(url: str) -> str:
     return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, parts.query, ""))
 
 
+def url_has_credentials(url: str) -> bool:
+    """Whether the URL carries ``user:password@``. Those would end up in logs and diagnostics."""
+    parts = urlsplit(url)
+    return parts.username is not None or parts.password is not None
+
+
+def redact_url(url: str) -> str:
+    """The URL without ``user:password@`` and without its query string, for logs and diagnostics."""
+    parts = urlsplit(url)
+    host = parts.netloc.rpartition("@")[2]
+    return urlunsplit((parts.scheme, host, parts.path, "", ""))
+
+
+def is_plain_http_to_network(url: str) -> bool:
+    """Whether the URL is ``http://`` to another machine, so the key would cross the network unencrypted."""
+    parts = urlsplit(url)
+    if parts.scheme.lower() != "http":
+        return False
+    host = (parts.hostname or "").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        return not ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return True
+
+
 class SSEParser:
     """Incremental Server-Sent Events parser.
 
@@ -104,6 +147,8 @@ class SSEParser:
                 self._event = value
             elif field == "data":
                 self._data.append(value)
+        if len(self._buffer) > MAX_SSE_LINE_BYTES:  # what is left is one unfinished line
+            raise HermesResponseError("Hermes sent a stream line that is too long")
         return events
 
 
@@ -309,8 +354,10 @@ class HermesClient:
     def __init__(self, session: aiohttp.ClientSession, url: str, api_key: str, *, verify_ssl: bool = True) -> None:
         self._session = session
         self.url = normalize_url(url)
+        self.display_url = redact_url(self.url)  # for logs and diagnostics
         self._api_key = api_key
         self._ssl = verify_ssl
+        self.idle_timeout = STREAM_IDLE_TIMEOUT
 
     def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json, text/event-stream"}
@@ -320,11 +367,18 @@ class HermesClient:
 
     @staticmethod
     async def _raise_for_status(resp: aiohttp.ClientResponse) -> None:
-        if resp.status < 400:
+        if resp.status < 300:
             return
+        if resp.status < 400:
+            # Redirects are not followed: the key and the conversation only go to the configured URL.
+            raise HermesResponseError(
+                f"Hermes answered with a redirect (HTTP {resp.status}); set the integration's URL to the final address"
+            )
         body = (await resp.text())[:200]
         if resp.status in (401, 403):
             raise HermesAuthError(f"Hermes rejected the API key (HTTP {resp.status})")
+        if resp.status == 429:
+            raise HermesBusyError(f"Hermes is busy (HTTP 429): {body}")
         if resp.status >= 500:
             raise HermesConnectionError(f"Hermes is unavailable (HTTP {resp.status}): {body}")
         raise HermesResponseError(f"Unexpected answer from Hermes (HTTP {resp.status}): {body}")
@@ -336,6 +390,7 @@ class HermesClient:
                 f"{self.url}/models",
                 headers=self._headers(),
                 ssl=self._ssl,
+                allow_redirects=False,
                 timeout=aiohttp.ClientTimeout(total=timeout),
             ) as resp:
                 await self._raise_for_status(resp)
@@ -379,12 +434,23 @@ class HermesClient:
                 json=body,
                 headers=self._headers(),
                 ssl=self._ssl,
-                # aiohttp only enforces this while awaiting its own I/O, never across our yields.
-                timeout=aiohttp.ClientTimeout(total=timeout, sock_connect=min(timeout, 15)),
+                allow_redirects=False,
+                # aiohttp only enforces these while awaiting its own I/O, never across our yields.
+                # ``total`` bounds the turn; ``sock_read`` ends it early when the stream goes silent.
+                timeout=aiohttp.ClientTimeout(
+                    total=timeout,
+                    sock_connect=min(timeout, CONNECT_TIMEOUT),
+                    sock_read=self.idle_timeout if timeout > self.idle_timeout else None,
+                ),
             ) as resp:
                 await self._raise_for_status(resp)
                 if resp.content_type == "application/json":
-                    payload = await resp.json()
+                    try:
+                        payload = await resp.json()
+                    except ValueError as err:
+                        raise HermesResponseError(f"Hermes sent a reply that is not valid JSON: {err}") from err
+                    if not isinstance(payload, dict):
+                        raise HermesResponseError("Hermes sent a reply that is not a JSON object")
                     if payload.get("status") in ("failed", "cancelled") or payload.get("error"):
                         raise HermesResponseError(_error_message(payload, "Hermes reported an error"))
                     if reply := output_text(payload.get("output") or [], speak_progress=speak_progress):
@@ -397,8 +463,14 @@ class HermesClient:
                             yield piece
                     if reader.done:
                         return
+        except aiohttp.ConnectionTimeoutError as err:
+            raise HermesConnectionError("Timed out connecting to Hermes") from err
+        except aiohttp.SocketTimeoutError as err:
+            raise HermesConnectionError(
+                f"Hermes sent nothing for {self.idle_timeout:g}s, not even a keepalive"
+            ) from err
         except TimeoutError as err:
-            raise HermesConnectionError(f"Timed out waiting for Hermes after {timeout:g}s") from err
+            raise HermesTimeoutError(f"Hermes did not finish the turn within {timeout:g}s") from err
         except aiohttp.ClientError as err:
             raise HermesConnectionError(f"Cannot connect to Hermes: {err}") from err
         if not reader.text_emitted:

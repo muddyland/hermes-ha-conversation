@@ -15,6 +15,24 @@
           "verify_ssl": "Turn off only for HTTPS with a self-signed certificate."
         }
       },
+      "insecure": {
+        "title": "Unencrypted connection",
+        "description": "{url} is plain HTTP to another machine. The API key and everything said to the assistant will cross the network unencrypted, and anyone who can read that traffic can use the profile's tools. Submit to continue anyway, or close this dialog and put Hermes behind a TLS reverse proxy first."
+      },
+      "reconfigure": {
+        "title": "Change the Hermes connection",
+        "description": "Change where this profile's API server is reached. The agents and their settings are kept.",
+        "data": {
+          "url": "API URL",
+          "api_key": "API key",
+          "verify_ssl": "Verify SSL certificate"
+        },
+        "data_description": {
+          "url": "Base URL of the profile's API server, ending in /v1.",
+          "api_key": "Leave empty to keep the stored key.",
+          "verify_ssl": "Turn off only for HTTPS with a self-signed certificate."
+        }
+      },
       "reauth_confirm": {
         "title": "Re-authenticate with Hermes",
         "description": "Hermes at {url} rejected the API key. Enter the profile's current API_SERVER_KEY.",
@@ -24,34 +42,86 @@
       }
     },
     "error": {
+      "already_configured": "Another entry already uses this Hermes API server.",
       "cannot_connect": "Failed to connect to Hermes. Check the URL and that the API server is running.",
       "invalid_auth": "Invalid API key.",
       "invalid_url": "Invalid URL.",
+      "url_credentials": "Leave the user name and password out of the URL. The API key is the credential.",
       "unknown": "Unexpected error. Check that the URL points at a Hermes API server and ends in /v1."
     },
     "abort": {
       "already_configured": "This Hermes API server is already configured.",
-      "reauth_successful": "Re-authentication was successful."
+      "reauth_successful": "Re-authentication was successful.",
+      "reconfigure_successful": "The connection was updated."
     }
   },
-  "options": {
-    "step": {
-      "init": {
-        "title": "Hermes voice options",
-        "data": {
-          "instructions": "Instructions",
-          "speak_progress": "Speak progress messages",
-          "send_context": "Send request context",
-          "timeout": "Timeout",
-          "conversation_prefix": "Conversation prefix"
-        },
-        "data_description": {
-          "instructions": "Extra system instructions sent with every turn. Leave empty to send none.",
-          "speak_progress": "Speak the short lines Hermes writes before using tools (for example 'One sec, I need to check a few things.') instead of staying silent until the final answer.",
-          "send_context": "Tell Hermes which satellite, device and area a voice request came from (with its language), so a job Hermes runs in the background can answer on the same satellite later. Typed requests without a satellite or device send nothing extra.",
-          "timeout": "How long to wait for a complete answer, in seconds (10-600).",
-          "conversation_prefix": "Hermes keeps history per named conversation, called the prefix followed by the Home Assistant conversation id."
+  "config_subentries": {
+    "conversation": {
+      "entry_type": "Conversation agent",
+      "initiate_flow": {
+        "user": "Add conversation agent",
+        "reconfigure": "Change conversation agent"
+      },
+      "step": {
+        "init": {
+          "title": "Hermes conversation agent",
+          "description": "One agent that voice assistants can use. Several agents can share a profile, each with its own instructions and settings.",
+          "data": {
+            "name": "Name",
+            "instructions": "Instructions",
+            "speak_progress": "Speak progress messages",
+            "strip_markdown": "Remove markdown from replies",
+            "send_context": "Send request context",
+            "conversation_scope": "Conversation memory"
+          },
+          "data_description": {
+            "name": "Name of the agent, as it appears in the list of conversation agents.",
+            "instructions": "Extra system instructions sent with every turn. Leave empty to send none.",
+            "speak_progress": "Speak the short lines Hermes writes before using tools (for example 'One sec, I need to check a few things.') instead of staying silent until the final answer.",
+            "strip_markdown": "Take asterisks, backticks, heading and list markers and link addresses out of replies before they are spoken.",
+            "send_context": "Tell Hermes which satellite, device and area a voice request came from, the signed-in user if there is one, and the language, so a job Hermes runs in the background can answer on the same satellite later. Requests with none of these send nothing extra.",
+            "conversation_scope": "How long Hermes keeps the thread of a conversation. Requests that do not come from a satellite always end with the Home Assistant conversation."
+          },
+          "sections": {
+            "advanced": {
+              "name": "Advanced",
+              "data": {
+                "timeout": "Timeout",
+                "conversation_prefix": "Conversation prefix",
+                "tool_details": "Record tool details"
+              },
+              "data_description": {
+                "timeout": "How long to wait for a complete answer, in seconds (10-600).",
+                "conversation_prefix": "Hermes keeps history per named conversation. The name starts with this prefix. Give agents that should not share history different prefixes.",
+                "tool_details": "Keep the arguments and output of Hermes's tool calls (shortened) in Home Assistant's conversation log. Off: only the tool names are kept."
+              }
+            },
+            "spoken_errors": {
+              "name": "Spoken error messages",
+              "description": "What is said when a turn fails. Replace them to change the wording or the language.",
+              "data": {
+                "speech_unreachable": "Hermes cannot be reached",
+                "speech_timeout": "The turn took longer than the timeout",
+                "speech_busy": "Hermes is at its limit of concurrent runs",
+                "speech_auth": "The API key was rejected",
+                "speech_error": "Hermes reported an error",
+                "speech_no_answer": "Hermes finished without a spoken answer"
+              }
+            }
+          }
         }
+      },
+      "abort": {
+        "reconfigure_successful": "The agent was updated."
+      }
+    }
+  },
+  "selector": {
+    "conversation_scope": {
+      "options": {
+        "conversation": "Until the conversation ends (5 minutes without a request)",
+        "satellite_daily": "One conversation per satellite per day",
+        "satellite": "One conversation per satellite, never reset"
       }
     }
   }

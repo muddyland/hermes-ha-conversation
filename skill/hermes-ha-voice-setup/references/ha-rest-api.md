@@ -36,7 +36,12 @@ return instead:
 
 - `"errors": {"base": "invalid_auth"}`: wrong key, or the key belongs to another profile.
 - `"errors": {"base": "cannot_connect"}`: HA can't reach the URL. Check the URL from HA's network.
+- `"errors": {"base": "url_credentials"}`: the URL holds `user:password@`. Leave it out.
 - `"type": "abort", "reason": "already_configured"`: an entry for this URL already exists.
+- `"type": "form", "step_id": "insecure"`: the URL is plain `http://` to another machine, so the
+  key will cross the network unencrypted. Tell the user. If they accept that, confirm with an
+  empty submit to the same flow:
+  `curl -s -H @"$H" -H 'Content-Type: application/json' -d '{}' "$HA/api/config/config_entries/flow/$FLOW" | jq '{type, title}'`
 
 If step 2 fails, start a new flow for the next attempt instead of reusing `$FLOW`.
 
@@ -59,5 +64,5 @@ ask "What was the code word?" "$CID" | jq -r '.response.speech.plain.speech'   #
 rm -f "$H"
 ```
 
-`response.response_type` is `error` and the speech says "Sorry, I couldn't reach Hermes" when the
-integration failed. See `troubleshooting.md`.
+`response.response_type` is `error` when the integration failed, and the speech says which kind of
+failure it was. See `troubleshooting.md`.

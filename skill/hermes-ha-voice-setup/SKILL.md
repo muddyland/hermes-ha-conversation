@@ -1,7 +1,7 @@
 ---
 name: hermes-ha-voice-setup
 description: "Use when linking HA Assist to Hermes. Sets up voice access."
-version: 0.1.0
+version: 0.2.0
 author: Hermes Agent
 license: MIT
 platforms: [linux, macos]
@@ -137,11 +137,10 @@ With a LAN bind, allow only HA's IP through the firewall, for example
 the voice API to `127.0.0.1:<port+1>` and put an nginx `server` block on the public port in front
 of it, using the host's existing cert. Use `proxy_buffering off` (replies are SSE; buffered, the
 "One sec…" line arrives with the answer), `proxy_read_timeout 660s` (integration timeout max 600 s),
-and `allow <HA-IP>; allow <host-IP>; deny all;` instead of a firewall rule. On the Hermes host
-(LabPatch server `hermes-agent`, no AI shell by default) ask `propose_shell_access` for just the
-conf path in `sites-enabled/` plus `nginx -t` and `systemctl reload nginx`. Write the file
-straight into `sites-enabled/`, because a `sudo ln -s` rule is flagged as effectively root. Check
-that certbot's deploy hook reloads nginx so renewals reach the new block. HA then uses
+and `allow <HA-IP>; allow <host-IP>; deny all;` instead of a firewall rule. Writing the conf file,
+`nginx -t` and `systemctl reload nginx` need root: if this agent has no such access, hand the user
+the file and the three commands to run themselves rather than asking for broad sudo. Check that the
+certificate's renewal hook reloads nginx so renewals reach the new block. HA then uses
 `https://<cert-name>:<port>/v1` with Verify SSL on.
 
 **d. Restart, with the user's agreement, in their shell.**
@@ -176,8 +175,12 @@ the Terminal & SSH add-on.
    `sed -n 's/^API_SERVER_KEY=//p' "$(hermes -p voice config env-path)"`.
 3. **Add the integration.** Settings → Devices & services → Add integration → **Hermes
    Conversation**. Enter the URL ending in `/v1`, the API key, and Verify SSL (keep on for
-   https). Options: `instructions`, `timeout` (default 120 s), `conversation_prefix`, and
-   `speak_progress` (keep on).
+   https). A plain `http://` URL to another machine asks for one more confirmation, because the
+   key travels unencrypted. The entry comes with one conversation agent. Its settings are on the
+   agent (the entry's row for it → **Reconfigure**): `instructions`, `speak_progress` (keep on),
+   `strip_markdown`, `send_context`, `conversation_scope`, and under Advanced `timeout` (default
+   120 s), `conversation_prefix` and `tool_details`. **Add conversation agent** adds another agent
+   on the same profile with its own settings, for example different instructions per room.
 4. **Pipeline.** Settings → Voice assistants → choose an assistant → Conversation agent = the
    Hermes entity. Turn on **Prefer handling commands locally**, so lights and timers use HA's
    built-in intents and only the rest goes to Hermes.
@@ -190,9 +193,11 @@ Done when an Assist question that is not a device command gets a spoken answer f
 
 ## Pitfalls
 
-- **"Sorry, I couldn't reach Hermes"** covers several failures: gateway down, wrong URL or prefix,
-  wrong key (under the multiplexer, only voice's own key opens `/p/voice/`), timeout, or 429
-  concurrency cap. See `references/troubleshooting.md`.
+- **Spoken errors name the kind of failure.** "Couldn't reach Hermes" is the gateway down, a wrong
+  host or port, or a dead connection. A wrong key says the key was rejected (under the multiplexer,
+  only voice's own key opens `/p/voice/`), a turn past the timeout says it took too long, the 429
+  concurrency cap says Hermes is busy, and anything else (a wrong `/p/<profile>/` prefix, a failed
+  run) says Hermes ran into a problem. See `references/troubleshooting.md`.
 - **Docker and 127.0.0.1:** in a bridged HA container, `127.0.0.1` is the container itself.
 - **A LAN bind on the multiplexer exposes the default profile's API too** (same listener, its own
   key). Keep that key strong and different from voice's.
@@ -201,10 +206,11 @@ Done when an Assist question that is not a device command gets a spoken answer f
 - **Memory is profile-wide:** every voice user and every HA conversation shares one memory.
   Anyone in the room can ask what it knows.
 - **HA conversation ids reset after 5 min idle.** The next utterance gets a fresh Hermes
-  `conversation` (no context), and only memory/session_search carry over.
+  `conversation` (no context), and only memory/session_search carry over. The agent's
+  `conversation_scope` can instead keep one conversation per satellite, per day or without end.
 - **Long tool runs vs satellites:** keepalives hold the HTTP stream open, but the listener hears
-  nothing until text arrives. The integration's `timeout` ends the turn. Keep the toolset and
-  `agent.max_turns` small.
+  nothing until text arrives. The agent's `timeout` ends the turn, and Hermes interrupts the run
+  when HA hangs up. Keep the toolset and `agent.max_turns` small.
 - **Acknowledgement lost:** if `display.interim_assistant_messages` is false for the profile, or
   `display.platforms.api_server.interim_assistant_messages` is false (the per-platform value wins),
   Hermes installs no commentary callback. For models that send the "One sec…" line as
